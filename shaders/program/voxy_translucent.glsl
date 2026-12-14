@@ -1,3 +1,4 @@
+// Voxy 半透明 LOD 几何 pass：将半透明颜色与细节打包输出至 outTransColor / outTransDetail。
 #define VOXY_TRANSLUCENT_PATCH
 #ifndef VOXY
 #define VOXY

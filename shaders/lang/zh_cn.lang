@@ -52,7 +52,11 @@ value.VEGETATION_SSS_STRENGTH.1.0=全档
 
 # ---- 天空与大气 ----
 option.CLOUDS_2D=云层
-option.CLOUDS_2D.comment=解析式 2D 平面云。关闭后天空与水面反射中的云一并移除。
+option.CLOUDS_2D.comment=双层解析云（下层自然积云 + 上层高空卷云）。关闭后天空与水面反射中的云一并移除。
+option.CLOUDS_2D_STYLE=云层模式
+option.CLOUDS_2D_STYLE.comment=2.5D 立体模式通过轻量 4 步高度剖面步进呈现真实云底与云冠起伏；极速 2D 模式进一步减少采样，适合低配核显。
+value.CLOUDS_2D_STYLE.0=2.5D 立体（默认）
+value.CLOUDS_2D_STYLE.1=极速 2D
 option.CLOUDS_2D_COVERAGE=云量
 option.CLOUDS_2D_COVERAGE.comment=天空被云覆盖的比例。雨天总会自动推向阴天。
 value.CLOUDS_2D_COVERAGE.0.35=稀少

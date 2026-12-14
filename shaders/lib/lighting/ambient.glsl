@@ -1,45 +1,18 @@
-// 帧数据取值实现（skyAmbientColor / frameDirectIrradiance / observerHorizonGeometry）+ 前向简单
-// 光照（forwardLightmapShade / forwardEntityShade，含单 tap 硬阴影读取端 shadowTex1HardVisibility）
-// ——skyAmbientColor 由通用全屏 vsh（fullscreen_vsh）与前向 program（gbuffers_translucent_simple）
-// 各自的 vsh 共用：colortex7 天空 LUT 两半区天顶行探针 fetch 双重职责——rgb = 各光源天顶色精确值
-//（球对称大气下天顶色与方位无关）、alpha = 有效性标记；有效取 (太阳 + 月亮) × SKY_AMBIENT_BRIGHTNESS
-//（与 getSkyColor 天顶采样同式、非活动半区写黑自动零贡献，色调 / 幅度随 LUT 自动跟进：昼夜 / 曙暮光 /
-// 海拔 / MS，与渲染天空同源同帧滞后），无效回退常量昼夜 mix；雨天去饱和最后并入。lutValid out 参数即
-// vSkyLutValid 的判定源（不消费的调用方丢弃）。frameDirectIrradiance / observerHorizonGeometry 是
-// vDirectIrradiance / vHorizon 两帧数据的取值实现——通用全屏 vsh 与「自带 vsh 输出同名 varying」的
-// 前向 program（gbuffers_translucent / gbuffers_opaque_entities）及 composite12 的 LUT 生成端 /
-// 云烘焙帧数据此前在各 vsh 手抄同式（「同名同式」靠人肉成对维护），2026-10 收敛为单真源、由共用
-// 结构性保证
-// 依赖先行 include：lib/common/globals/uniforms.glsl（colortex7 / frameCounter / sunAngle /
-//   rainStrength / cameraPosition——observerHorizonGeometry；shadowTex1HardVisibility 另消费
-//   shadowtex1；forwardEntityShade 另消费 shadowDistance）+ lib/common/globals/constants.glsl
-//   （TAU / SKYVIEW_* / SKYVIEW_LUT_VALID_MARKER / SKY_AMBIENT_BRIGHTNESS / 昼夜回退常量 /
-//   TORCHLIGHT_* / MIN_AMBIENT / FORWARD_LIGHTMAP_BRIGHTNESS（forwardLightmapShade 亮度倍率）/
-//   PI / EARTH_RADIUS / TIME_NOON_RAMP / TIME_NIGHT_RAMP /
-//   SOLAR_IRRADIANCE / MOON_IRRADIANCE——帧数据两函数；末地另需 END_SKY_AMBIENT（skyAmbientColor
-//   的 END 早退）；forwardEntityShade / shadowTex1HardVisibility 另需 SHADOW_BIAS_* /
-//   shadowMapResolution）+ utils/space.glsl（relativeWorldToShadowScreen——shadowTex1HardVisibility /
-//   forwardEntityShade；viewToWorldDirection / viewToRelativeWorld 仅 forwardEntityShade）
-//   ——现有全部消费方（含通用全屏 vsh 与 lib/water/surface.glsl 的接入方）的平铺顺序均已满足
+// 帧级光照环境数据（方向性天空光、直射辐照度、地平线几何）与前向简单光照（含单 tap 硬阴影）
+// 依赖：uniforms.glsl、constants.glsl；片段阶段前向阴影另需 utils/space.glsl
 #ifndef LIB_LIGHTING_AMBIENT_GLSL
 #define LIB_LIGHTING_AMBIENT_GLSL
 
-// 返回天空环境辐照度基色；lutValid = 探针判定的 LUT 有效性（0/1）
-vec3 skyAmbientColor(out float lutValid) {
+// 从 sky-view LUT 4 点求值方向性天空环境辐照度：skyUp（半球均值）、skySun（向阳侧）、skyAnti（背阳侧）
+// 同时通过天顶探针校验 LUT 有效性输出 lutValid（0/1），无效时回退昼夜常量
+void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
 #ifdef END
-    // 末地专用天光（2026-10）：末地 has_skylight = true（原版 skylight 15、开阔 lm.y ≈ 1），环境光项
-    // vSkyAmbient × lm.y⁴ 在末地活着，而天空 LUT 本维度不生成——下方主路径会回退主世界白天天空色
-    // DAY_SKY_AMBIENT（亮蓝）=「末地天光蓝蓝的、非常亮」的根因；改供 END_SKY_AMBIENT 常量（= 末地
-    // 天色 × π、与天空亮度结构性同比例，见 constants.glsl 末地天光段），无 LUT / 探针依赖、首帧即
-    // 正确。lutValid 恒 1：末地无 LUT 读者（deferred_init 天空分支 / composite_fog 编译剔除、water
-    // 反射走 DIMENSION_SKY_COLOR 常量路径），值仅保 out 签名
     lutValid = 1.0;
-    return END_SKY_AMBIENT;
+    skyUp   = END_SKY_AMBIENT;
+    skySun  = END_SKY_AMBIENT * 0.8;
+    skyAnti = END_SKY_AMBIENT * 0.8;
 #else
-    // 探针取各半区角 texel（太阳半区天顶行 (260,100)、月亮半区天顶行 (260,0)）——无效内容在整片
-    // 区域同现、单 texel 探针足以拦截；NaN 对比较返回 false、同样落入无效分支。
-    // gaux4 = colortex7 的采样别名——本函数的消费者含 gbuffers vsh（前向 program），gbuffers
-    // 阶段读缓冲须用 gaux 名（deferred / composite 阶段两者同单元等价）
+    // 天顶探针校验两半区有效性（使用 gaux4 别名以兼容 gbuffers 顶点阶段）
     vec4 skySunProbe  = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, SKYVIEW_LUT_H), 0);
     vec4 skyMoonProbe = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, 0), 0);
     bool skyLutValid = frameCounter > 0
@@ -49,23 +22,58 @@ vec3 skyAmbientColor(out float lutValid) {
                 && all(lessThan(abs(skyMoonProbe.rgb), vec3(65000.0)));
     lutValid = skyLutValid ? 1.0 : 0.0;
 
-    // 无效回退：常量昼夜 mix，权重 = 太阳高度慢族门（过渡窗比直射门宽、晨昏环境不断黑）
-    float dayFactor = smoothstep(-0.10, 0.25, sin(sunAngle * TAU));
-    vec3 ambient = mix(NIGHT_SKY_AMBIENT, DAY_SKY_AMBIENT, dayFactor);
     if (skyLutValid) {
-        ambient = (skySunProbe.rgb + skyMoonProbe.rgb) * SKY_AMBIENT_BRIGHTNESS;
+        // 4 点 LUT 采样（天顶、向阳低空、侧向中空、背阳低空）；月半区方位与日相反，交叉相加保持同轴
+        int xSun  = int(float(SKYVIEW_LUT_W - 1) * 0.15);
+        int xSide = int(float(SKYVIEW_LUT_W - 1) * 0.707);
+        int xAnti = SKYVIEW_LUT_W - 1;
+        int ySun  = int(float(SKYVIEW_LUT_H - 1) * 0.33);
+        int ySide = int(float(SKYVIEW_LUT_H - 1) * 0.23);
+        int yAnti = int(float(SKYVIEW_LUT_H - 1) * 0.30);
+
+        vec3 pZen  = max(skySunProbe.rgb, vec3(0.0)) + max(skyMoonProbe.rgb, vec3(0.0));
+        vec3 pSun  = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  SKYVIEW_LUT_H + ySun),  0).rgb, vec3(0.0))
+                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, yAnti),                 0).rgb, vec3(0.0));
+        vec3 pSide = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSide, SKYVIEW_LUT_H + ySide), 0).rgb, vec3(0.0))
+                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSide, ySide),                 0).rgb, vec3(0.0));
+        vec3 pAnti = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, SKYVIEW_LUT_H + yAnti), 0).rgb, vec3(0.0))
+                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  ySun),                  0).rgb, vec3(0.0));
+
+        float baseScale = SKY_AMBIENT_BRIGHTNESS * SKY_AMBIENT_MULTI_SCALE;
+        skyUp   = (0.50 * pZen + 0.14 * pSun + 0.22 * pSide + 0.14 * pAnti) * baseScale;
+        skySun  = (0.18 * pZen + 0.56 * pSun + 0.26 * pSide) * (baseScale * SKY_AMBIENT_SUN_SIDE_SCALE);
+        skyAnti = (0.50 * pZen + 0.25 * pSide + 0.25 * pAnti) * (baseScale * SKY_AMBIENT_ANTI_SIDE_SCALE);
+    } else {
+        float dayFactor = smoothstep(-0.10, 0.25, sin(sunAngle * TAU));
+        vec3 fallback = mix(NIGHT_SKY_AMBIENT, DAY_SKY_AMBIENT, dayFactor);
+        skyUp   = fallback;
+        skySun  = fallback * 0.8;
+        skyAnti = fallback * 0.8;
     }
-    // 雨天去饱和：向亮度单色略偏冷 mix（幂雨天空灰蓝）
-    return mix(ambient, vec3(dot(ambient, vec3(0.3333))) * vec3(0.90, 0.95, 1.05), rainStrength);
+
+    // 雨天去饱和并柔化水平冷暖方向差
+    if (rainStrength > 0.0) {
+        vec3 rainTint = vec3(0.90, 0.95, 1.05);
+        skyUp   = mix(skyUp,   vec3(dot(skyUp,   vec3(0.3333))) * rainTint, rainStrength);
+        skySun  = mix(skySun,  vec3(dot(skySun,  vec3(0.3333))) * rainTint, rainStrength);
+        skyAnti = mix(skyAnti, vec3(dot(skyAnti, vec3(0.3333))) * rainTint, rainStrength);
+        float overcast = rainStrength * 0.7;
+        skySun  = mix(skySun,  skyUp * 0.82, overcast);
+        skyAnti = mix(skyAnti, skyUp * 0.78, overcast);
+    }
 #endif
 }
 
-// 统一时间系统的门控加权和直射辐照度（vDirectIrradiance 的取值实现，任意阶段可用——vsh 意图）：
-// 太阳 / 月亮各自世界高度的线性门（日月恰好相对、两门永不同时为正，门控加权和即「按光源选边 +
-// 切换瞬间双 0 黑过渡」；晨昏主光源切换的阴影跳变由本黑过渡吸收）+ 雨天衰减。入参 = 两光源世界
-// 高度（sunHeight 恒取 sin(sunAngle·TAU) 的时间门高度、moonHeight 取月亮世界方向 y——与
-// fullscreen_vsh 的 vSunHeight / vMoonHeight 同源）。消费方：通用全屏 vsh、gbuffers_translucent /
-// gbuffers_opaque_entities 的自带 vsh、composite12 云天空盒烘焙帧数据（此前四处手抄同式）
+// 返回半球均值天空环境光（兼容单色调用方）
+vec3 skyAmbientColor(out float lutValid) {
+    vec3 skyUp;
+    vec3 skySun;
+    vec3 skyAnti;
+    skyAmbientDirectional(skyUp, skySun, skyAnti, lutValid);
+    return skyUp;
+}
+
+// 按太阳/月亮高度门控计算帧级直射辐照度（含雨天衰减）
 vec3 frameDirectIrradiance(float sunHeight, float moonHeight) {
     float noonFactor  = clamp(sunHeight  * TIME_NOON_RAMP,  0.0, 1.0);
     float nightFactor = clamp(moonHeight * TIME_NIGHT_RAMP, 0.0, 1.0);
@@ -73,10 +81,7 @@ vec3 frameDirectIrradiance(float sunHeight, float moonHeight) {
          * (1.0 - 0.75 * rainStrength);
 }
 
-// 观察者地平线几何 (cosBeta, beta, zenithHorizon)：beta = 地平线到天底的角跨度、zenithHorizon =
-// 天顶到地平线的角跨度（与 sky.glsl 生成端 skyViewLutTexel 同式——观察者半径取相机 / 玩家海拔
-// 近似）。消费方：通用全屏 vsh（vHorizon）、gbuffers_translucent 的自带 vsh、composite12 LUT
-// 生成端（vSkyHorizon——此前三处手抄同式）；采样端经帧数据 varying 透传，不重复求值
+// 计算观察者地平线几何 (cosBeta, beta, zenithHorizon)
 vec3 observerHorizonGeometry() {
     float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
     float altitudeTerm = max((r - EARTH_RADIUS) * (r + EARTH_RADIUS), 0.0);
@@ -85,13 +90,7 @@ vec3 observerHorizonGeometry() {
     return vec3(cosBeta, beta, PI - beta);
 }
 
-// 水下物体彩色吸收与独立亮度补偿（地形 / 前向实体 / 简单半透明共用单真源）。
-// lmSky 为 remapLightmap 后的物体天光级，不是眼位 eyeBrightnessSmooth；
-// 与焦散 pow2 天光门互补：满天光无额外吸收，深水低天光更偏蓝青。
-// 只调物体最终着色，不调雾色；composite_fog 的眼到物体距离吸收保留，二者分工。
-// 依赖 constants（WATER_FOG / WATER_FOG_COLOR / WATER_UW_SURFACE_ABSORPTION /
-// WATER_UW_SURFACE_BRIGHTNESS），返回有效颜色倍率（含补偿，不是纯透射率）。
-// 与 uniforms（isEyeInWater），均由 program 先行平铺 include。
+// 水下物体按天光级（remapLightmap 后 lm.y）施加彩色吸收与独立亮度补偿
 vec3 underwaterSurfaceColorScale(float lmSky) {
 #ifdef WATER_FOG
     if (isEyeInWater == 1) {
@@ -103,15 +102,9 @@ vec3 underwaterSurfaceColorScale(float lmSky) {
     return vec3(1.0);
 }
 
-// 前向简单光照（光照图轻量着色）：前向半透明的「deferred 之后」路径消费——各项与
-// shadeSurface 的环境 / 方块光项逐项同源（辐照度形式），无直射 / 阴影 / 法线（阳光下略暗于
-// 受光地形，春v2 同取舍；夜视项不接——shadeSurface 亦无、避免与地形观感分叉，接的话两侧成对
-// 加）。lm 为 remapLightmap 后的值；半球项取 1 = 向上表面档（粒子 / 雨雪无法线，最亮参考档与受光
-// 地面衔接）。整体 × FORWARD_LIGHTMAP_BRIGHTNESS（constants.glsl，2026-10 按反馈「玻璃 / 雨雾
-// 有些暗」接入——无直射项路径的观感提亮旋钮，覆盖本函数全部调用方：玻璃等非水分支 + 简单半透明
-// 两档；forwardEntityShade 不受影响）
+// 前向光照图轻量着色（无直射与法线，用于粒子、雨雪、玻璃等半透明路径）
 vec3 forwardLightmapShade(vec3 albedoLinear, vec2 lm, vec3 skyAmbient) {
-    vec2 lmPow4 = lm * lm; // 两分量平方再平方、免 pow 调用
+    vec2 lmPow4 = lm * lm;
     lmPow4 *= lmPow4;
     vec3 irradiance = skyAmbient * lmPow4.y
                     + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)
@@ -122,49 +115,26 @@ vec3 forwardLightmapShade(vec3 albedoLinear, vec2 lm, vec3 skyAmbient) {
 
 #ifdef STAGE_FRAGMENT
 
-// shadowtex1 单 tap 硬判定可见性（最简档，2026-10 自两处复制收敛为单真源）：水面直射门控
-//（lib/water/surface.glsl 的 shadeWaterSurface）与实体前向直射（下方 forwardEntityShade）共用的
-// 读取端——「同款最简档」由单真源结构性保证。shadowOrigin 为相对世界系采样起点（**已含调用方的
-// normal offset**——两消费方的 offset 形式各异：水面按世界 up 固定小偏移、实体按坡度缩放，语义
-// 差异留在调用方）；tex1 只含不透明几何（水面 / 玻璃等半透明遮挡不细究、按全亮放行），出屏 /
-// 超距门控同样在调用方（本函数只管「shadow 屏幕坐标 → 精确纹素 step 比较」，出屏按全亮——贴图
-// 覆盖外无内容）。不复用 sampleShadowVisibility（6~12 tap PCF + 彩色阴影 + SS trace 对前向逐像素
-// 过重；软影 / 彩影为升级点，include shadow.glsl 换调用即得）。硬边无软化、交 TAA 时间累积
+// shadowtex1 单 tap 硬阴影可见性（供水面与前向实体共用，出屏返回 1）
 float shadowTex1HardVisibility(vec3 shadowOrigin) {
     float distortFactor;
     vec3 shadowPos = relativeWorldToShadowScreen(shadowOrigin, distortFactor);
-    if (any(notEqual(clamp(shadowPos.xy, 0.0, 1.0), shadowPos.xy))) return 1.0; // 出屏：贴图外无内容
+    if (any(notEqual(clamp(shadowPos.xy, 0.0, 1.0), shadowPos.xy))) return 1.0;
     ivec2 texel = clamp(ivec2(shadowPos.xy * float(shadowMapResolution)),
                         ivec2(0), ivec2(shadowMapResolution - 1));
     return step(shadowPos.z - SHADOW_BIAS_DEPTH, texelFetch(shadowtex1, texel, 0).r);
 }
 
-// 前向简单光照（直射 + 天光档，2026-10 接入）：实体「deferred 之后」分支（gbuffers_opaque_entities）
-// 专供——粒子 / 雨雪等无法线几何不适用（仍走 forwardLightmapShade 的半球 = 1 最亮档）。三项与
-// shadeSurface 逐项同源（辐照度形式，实体无 SSS 标记〔半透明混合类纪律〕恒 max(ndl, 0)）：
-//   直射 = directIrradiance × directTransmittance × NdotL × 阴影可见性（帧数据由接入方 vsh 输出，
-//         与通用全屏 vsh 同名同式——Iris 拆分实体绘制时「前 deferred 实体（延迟光照）」与
-//         「后 deferred 实体（本函数）」同屏，日落红化 / 量级一致才不穿帮）
-//   天光 = skyAmbient × lm.y⁴ × 半球近似（shadeSurface 同式）；方块光 / 地板与 forwardLightmapShade 同式
-// 阴影可见性 = **shadowtex1 单 tap 最简硬判定**（水面直射门控同款，lib/water/surface.glsl——
-// 不复用 sampleShadowVisibility：6~12 tap PCF + 彩色阴影三分支 + SS trace 对前向逐像素过重；
-// 软影 / 彩色阴影是升级点，include shadow.glsl 换调用即得）。tex1 只含不透明几何：半透明实体
-// 多不在其中（水同款），在其中的实体由 normal offset（sampleShadowVisibility 同式斜率缩放）+
-// SHADOW_BIAS_DEPTH 防自阴影痤疮；玻璃等透射遮挡不细究（按全亮放行）；超 shadowDistance / 出屏
-// 按全亮。硬边无软化、交 TAA 时间累积。lm 为 remapLightmap 后的值；normalView 观察空间法线
-//（gbufferViewNormal 出口——导数法线或 labPBR 贴图法线，未过 gbuffer 编解码往返故入口就地归一）
+// 前向实体光照（直射 + 单 tap 阴影 + 半球天光 + 方块光）；无天光维度直射编译剔除
 vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPos,
                         vec3 lightDirWorld, vec3 directIrradiance, vec3 directTransmittance,
                         vec3 skyAmbient) {
-    vec3 normalWorld = normalize(viewToWorldDirection(normalView)); // mat3 纯旋转，但入口未保证单位长
+    vec3 normalWorld = normalize(viewToWorldDirection(normalView));
 
 #ifndef DIM_NO_DIRECT_LIGHT
     vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
-    // 与延迟地形 / 水面一致：实际眼点距离，不是玩家相对原点距离。
     float distWorld = length(viewPos);
 
-    // 直射可见性（单 tap；背光面 ndl ≤ 0 直射本就为 0、免 fetch）：normal offset 取
-    // sampleShadowVisibility 同式斜率缩放（距离 + 背光坡度放大），起点构造后交单 tap 读取端
     float ndl = dot(normalWorld, lightDirWorld);
     float sunVis = 1.0;
 #ifndef DIM_NO_SHADOW
@@ -175,19 +145,13 @@ vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPo
         sunVis = shadowTex1HardVisibility(shadowOrigin);
     }
 #endif
-    // 无阴影贴图但保留直射（DIM_NO_SHADOW 单独成立时）：sunVis 恒 1——现无维度落在该组合
-    //（下界 / 末地直射已被 DIM_NO_DIRECT_LIGHT 整段剔除，见下方 #else）
 
-    // 天光门（shadeSurface 同窗同式含 pow4 整形，constants.glsl 直射天光门分区）：实体在洞穴 /
-    // 深室内与地形同门不吃直射，Iris 拆分绘制时前后 deferred 实体行为一致
+    // 天光门（与延迟光照同窗同式，防止室内/洞穴超距漏直射）
     float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);
     skyGate *= skyGate;
     skyGate *= skyGate;
     vec3 directTerm = directIrradiance * directTransmittance * skyGate * (max(ndl, 0.0) * sunVis);
 #else
-    // 维度无天光（DIM_NO_DIRECT_LIGHT，下界 / 末地，2026-10）：直射项整段编译剔除（shadeSurface
-    // 同纪律——此前只经天光门乘零，实机反馈下界疑似直射漏光后改结构性为零）；单 tap 阴影 / wrap
-    // 余弦 / 天光门全免，lightDirWorld / directIrradiance / directTransmittance 入参成死参
     vec3 directTerm = vec3(0.0);
 #endif
 

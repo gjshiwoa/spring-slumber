@@ -1,24 +1,22 @@
-// Voxy 最近半透明层：位置 / 遮挡检查、水面框架接入与玻璃 alpha 合成。
-// 依赖（program 平铺引入）：constants / uniforms / packing / color / space / noise /
-// gbuffer_data / compat/voxy/scene / lighting/ambient / water/surface（及其依赖）。
-// 输出最终线性颜色；colortex6 与背景快照的写入由 deferred pass 负责。
+// Voxy 半透明层合成：深度遮挡检测、水面着色接入与玻璃 alpha 混合
+// 依赖：constants / uniforms / packing / color / space / noise / gbuffer_data /
+//   compat/voxy/scene / lighting/ambient / water/surface
 #ifndef LIB_COMPAT_VOXY_TRANSLUCENT_GLSL
 #define LIB_COMPAT_VOXY_TRANSLUCENT_GLSL
 #if defined(VOXY) && defined(STAGE_FRAGMENT)
 vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
                              vec3 sunDirection, vec3 moonDirection, vec3 lightDirection,
-                             vec3 horizon, float skyLutValid, vec3 directIrradiance,
+                             vec3 horizon, float skyLutValid, vec3 directIrradiance, vec3 directTransmittance,
                              vec3 skyAmbient, float snapshotDecodeScale) {
     ivec2 pixel = ivec2(bufferPx);
     vec4 detail = texelFetch(colortex17, pixel, 0);
-    // 清屏 / 无效深度先退；玻璃只解包颜色与 lightmap，不付水面法线成本。
+    // 跳过清屏与无效深度
     if (detail.b == 0.0) return color;
     vec3 viewPos;
     if (!voxyDepthViewPosition(vxDepthTexTrans, bufferPx, jitterUv, viewPos)) return color;
 
     float bgDepth = texelFetch(depthtex1, pixel, 0).r;
-    // 原版天空没有待比较的位置；LOD 远景常在此分支，省去无消费者的远平面重建。
-    // 无几何时 scene 保留占位值，但下方只在 bgValid 时读取它。
+    // 原版天空跳过远平面重建，仅在存在不透明背景时做深度遮挡比较
     vec3 bgViewPos = vec3(0.0);
     if (bgDepth < 1.0) {
         vec2 uv = applyInverseJitter(bufferPx / vec2(viewWidth, viewHeight), jitterUv);
@@ -37,7 +35,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
         footprint /= renderRegionScale().y;
 #endif
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
-            lightDirection, horizon, skyLutValid, directIrradiance, skyAmbient,
+            lightDirection, horizon, skyLutValid, directIrradiance, directTransmittance, skyAmbient,
             snapshotDecodeScale, jitterUv, normalW, footprint);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);

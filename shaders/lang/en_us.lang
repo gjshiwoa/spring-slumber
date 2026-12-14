@@ -52,7 +52,11 @@ value.VEGETATION_SSS_STRENGTH.1.0=Maximum
 
 # ---- Sky & Atmosphere ----
 option.CLOUDS_2D=Clouds
-option.CLOUDS_2D.comment=Analytic 2D cloud layer. Disabling removes clouds from the sky and from water reflections.
+option.CLOUDS_2D.comment=Dual-layer analytic clouds (lower realistic cumulus + high-altitude cirrus). Disabling removes clouds from sky and water reflections.
+option.CLOUDS_2D_STYLE=Cloud Style
+option.CLOUDS_2D_STYLE.comment=2.5D Volumetric uses lightweight 4-step height extrusion for sculpted cloud bases and billowing tops; Fast 2D lowers texture fetches for ultra-low-end iGPUs.
+value.CLOUDS_2D_STYLE.0=2.5D Volumetric (Default)
+value.CLOUDS_2D_STYLE.1=Fast 2D
 option.CLOUDS_2D_COVERAGE=Cloud Coverage
 option.CLOUDS_2D_COVERAGE.comment=How much of the sky is covered by clouds. Rain always pushes towards overcast.
 value.CLOUDS_2D_COVERAGE.0.35=Rare

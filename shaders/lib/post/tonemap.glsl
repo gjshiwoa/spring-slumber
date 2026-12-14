@@ -1,5 +1,5 @@
-// 本文件实现源自下列上游作品（经春雷 lib/post/simple_tonemap.glsl 带入），其随代码发布的 MIT
-// 声明原样保留于下（依 MIT 条款：版权与许可声明须随副本保留）：
+// Tonemap 算子族（AgX / Filmic / ACES / Hable），统一输出 display-referred linear [0, 1]。
+// 依赖：constants.glsl。
 //
 // MIT License
 //
@@ -22,19 +22,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-
-// All values used to derive this implementation are sourced from Troy's initial AgX
-// implementation/OCIO config file available here:
+//
+// AgX parameters sourced from Troy Sobotka's AgX OCIO config:
 //   https://github.com/sobotka/AgX
-
-// Tonemap 算子族（lib/post/tonemap.glsl）。AgX 为本包原有实现；Filmic / ACES / Hable 三算子
-// 自春雷 lib/post/simple_tonemap.glsl 移植（2026-10，游戏内 TONEMAP 宏切换），上游同源
-//（dmnsgn/glsl-tone-map 谱系、ACES 为 Stephen Hill 拟合、Hable = Uncharted 2 filmic）。
-// 全算子同一输出契约：display-referred linear [0,1]（AgX 末段 pow 2.2 即「回到线性」），
-// 显示前的 gamma 矫正（linearToSrgb）由 final 负责
-// 依赖接入方先行 include lib/common/globals/constants.glsl
-//（TONEMAP / AGX_ADDITIVE / min_ev / max_ev / ACES_ADDITIVE / FILMIC_ADDITIVE /
-//  HABLE_ADDITIVE / HABLE_WHITE_POINT）
 #ifndef LIB_TONEMAP_GLSL
 #define LIB_TONEMAP_GLSL
 
@@ -50,7 +40,7 @@ const mat3 AgXOutsetMatrix = mat3(
     -0.0990297440797205, -0.0989611768448433, 1.15107367264116
 );
 
-// AgX 默认对比度曲线的 6 阶多项式近似
+// AgX 默认对比度曲线的 6 阶多项式近似。
 vec3 agxDefaultContrastApprox6(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -64,10 +54,10 @@ vec3 agxDefaultContrastApprox6(vec3 x) {
            - 0.00232;
 }
 
-// 线性 HDR → tonemap 后的线性显示参考值（仍为线性，final 侧再做 linearToSrgb）
+// AgX 色调映射，输出线性显示参考值（gamma 矫正在 final 完成）。
 vec3 agx(vec3 color) {
     color = max(color, 0.0);
-    color += exp2(min_ev); // 抬高黑位，避免 log2(0)
+    color += exp2(min_ev); // 抬高黑位避免 log2(0)
     color *= AGX_ADDITIVE;
     color = AgXInsetMatrix * color;
 
@@ -78,15 +68,12 @@ vec3 agx(vec3 color) {
 
     color = AgXOutsetMatrix * color;
     color = max(color, 0.0);
-    color = pow(color, vec3(2.2)); // 回到线性（display-referred linear）
+    color = pow(color, vec3(2.2)); // 回到线性域
 
     return color;
 }
 
-// ---- 以下三算子自春雷 lib/post/simple_tonemap.glsl 移植（逐式同款，仅改名 Hable = 其 Uncharted2）----
-
-// ACES：Stephen Hill 的 RRT+ODT 多项式拟合（输入线性 HDR，输出 display-referred linear）
-// https://github.com/TheRealMJP/BakingLab/blob/master/BakingLab/ACES.hlsl
+// ACES RRT+ODT 多项式拟合（Stephen Hill）。
 const mat3 LINEAR_TO_ACES = mat3(
     0.59719, 0.07600, 0.02840,
     0.35458, 0.90834, 0.13383,
@@ -112,7 +99,7 @@ vec3 ACES(vec3 col) {
     return ACES_TO_LINEAR * aces;
 }
 
-// Hable（Uncharted 2 filmic，John Hable）：hableCurve 为曲线本体（未归一白位）
+// Hable（Uncharted 2）filmic 曲线本体。
 vec3 hableCurve(vec3 x) {
     float A = 0.15;
     float B = 0.50;
@@ -123,26 +110,22 @@ vec3 hableCurve(vec3 x) {
     return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
 }
 
-// Hable 入口：白位点（HABLE_WHITE_POINT）归一到 1，春雷 Uncharted2 同式
+// Hable 色调映射，按 HABLE_WHITE_POINT 归一白位。
 vec3 Hable(vec3 x) {
     vec3 curr = hableCurve(x * HABLE_ADDITIVE);
     vec3 whiteScale = 1.0 / hableCurve(vec3(HABLE_WHITE_POINT));
     return curr * whiteScale;
 }
 
-// Filmic：有理式 filmic 曲线（负分量入口内钳 0，春雷同式）
+// 有理式 Filmic 曲线。
 vec3 Filmic(vec3 x) {
     x *= FILMIC_ADDITIVE;
     vec3 X = max(vec3(0.0), x);
     return (X * (6.2 * X + 0.5)) / (X * (6.2 * X + 1.7) + 0.06);
 }
 
-// 统一出口（TONEMAP 宏 = constants.glsl 游戏内选项，引擎回写宏行切换档位）：
-// 0 = agx（默认，逐位回退接入史实）1 = Filmic 2 = ACES 3 = Hable。
-// 入口统一钳非负（调用方色彩滤镜的饱和度 >1 / 对比度 >1 会把低通道压负，四算子均要求非负
-// 输入；春雷 TONEMAP_TYPE(max(hdrColor, 0.0)) 同款守卫）；出口同样钳非负——ACES 拟合在
-// 极小正值处有轻微负过冲（a = x(x+0.0246)−0.0000905 于 x ≲ 0.0036 为负），而 final 的
-// linearToSrgb pow 对负值未定义；agx 分支首尾各有一体 max、无重复求值
+// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable）。
+// 出入口均钳非负，防止前置滤镜负通道或 ACES 暗部微弱负过冲破坏后续 gamma。
 vec3 applyTonemap(vec3 color) {
     color = max(color, 0.0);
 #if TONEMAP == 1

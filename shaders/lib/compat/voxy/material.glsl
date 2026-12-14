@@ -1,7 +1,5 @@
-// Voxy V1 片段补丁：面法线、材质标记与半透明 lightmap/type 编码。
-// 依赖（program 平铺引入）：constants / packing。
-// 宿主提供 VoxyFragmentParameters / vxModelView；program 提供输出与 VOXY_TRANSLUCENT_PATCH。
-// voxy_emitFragment 为宿主规定的回调名，不是独立 pass 的 main。
+// Voxy 片段补丁：面法线、植被判定与 gbuffer/半透明编码
+// 依赖：constants.glsl、utils/packing.glsl（voxy_emitFragment 为宿主回调）
 #ifndef LIB_COMPAT_VOXY_MATERIAL_GLSL
 #define LIB_COMPAT_VOXY_MATERIAL_GLSL
 
@@ -17,9 +15,9 @@ bool voxyVegetation(uint id) {
 #ifdef VOXY_TRANSLUCENT_PATCH
 void voxy_emitFragment(VoxyFragmentParameters p) {
     outTransColor = p.sampledColour * p.tinting;
-    // 16bit lightmap 整数码 + 1：零留给清屏，负号标记水；RGBA32F 保持逐整数精确。
+    // 16bit lightmap 整数码 + 1：0 留给清屏，负号标记水面
     float lmCode = floor(pack2x8To16(p.lightMap.x, p.lightMap.y) * 65535.0 + 0.5) + 1.0;
-    // 只有水面消费法线；玻璃保留 lightmap/type，免做矩阵变换与八面体编码。
+    // 仅水面需要法线，玻璃跳过变换与编码
     vec2 normalOct = vec2(0.0);
     if (p.customId == uint(BLOCK_WATER)) {
         lmCode = -lmCode;

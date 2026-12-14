@@ -1,3 +1,4 @@
+// Voxy 不透明 LOD 几何 pass：将材质与法线/光照细节打包输出至 outMaterial / outDetail。
 #ifndef VOXY
 #define VOXY
 #endif

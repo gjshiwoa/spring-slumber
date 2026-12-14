@@ -1,5 +1,6 @@
-// deferred3：Voxy 最近半透明层，位于 deferred2 之后、原版 water 之前。
-// Voxy 关闭时 properties 禁用本 pass；保留可独立编译的颜色透传路径。
+// deferred3：合成 Voxy 最近半透明层至 colortex6，并同步更新 colortex4 背景快照。
+// 位于 deferred2 之后、原版 water 之前；未启用 VOXY 时退化为 colortex6 透传。
+
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"
 #include "/lib/common/utils/packing.glsl"
@@ -13,6 +14,7 @@
 
 #ifdef VOXY
 #include "/lib/atmosphere/atmosphere.glsl"
+#define FULLSCREEN_DIRECT_TRANSMITTANCE
 #include "/lib/common/pipeline/gbuffer_data.glsl"
 #include "/lib/compat/voxy/scene.glsl"
 #include "/lib/atmosphere/sky.glsl"
@@ -41,6 +43,7 @@ in vec3 vSunDirection;
 in vec3 vMoonDirection;
 in vec3 vLightDirection;
 in vec3 vDirectIrradiance;
+in vec3 vDirectTransmittance;
 in vec3 vSkyAmbient;
 in vec3 vHorizon;
 in float vExposure;
@@ -52,7 +55,7 @@ void main() {
 #ifdef VOXY
     vec3 color = compositeVoxyTranslucent(texelFetch(colortex6, pixel, 0).rgb,
         gl_FragCoord.xy, vJitter, vSunDirection, vMoonDirection, vLightDirection,
-        vHorizon, vSkyLutValid, vDirectIrradiance, vSkyAmbient,
+        vHorizon, vSkyLutValid, vDirectIrradiance, vDirectTransmittance, vSkyAmbient,
         WATER_BG_SNAPSHOT_HEADROOM / max(vExposure, 1e-5));
     outColor = vec4(color, 1.0);
     outSnapshot = vec4(clamp(color * vExposure / WATER_BG_SNAPSHOT_HEADROOM, 0.0, 1.0), 1.0);
