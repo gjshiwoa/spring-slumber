@@ -29,14 +29,14 @@ VARYING vec2 vTexCoord;
 VARYING vec4 vColor;
 VARYING vec2 vLmcoord;
 VARYING vec3 vViewPos;
-VARYING vec2 vJitter;       // TAA 抖动（UV 域），供折射去抖使用
-VARYING vec3 vSunDirection; // 帧级光照与大气数据
-VARYING vec3 vMoonDirection;
-VARYING vec3 vLightDirection;
-VARYING vec3 vDirectIrradiance;
-VARYING vec3 vDirectTransmittance;
-VARYING vec3 vSkyAmbient;
-VARYING vec3 vHorizon;
+flat VARYING vec2 vJitter;       // TAA 抖动（UV 域，帧级常量免插值）
+flat VARYING vec3 vSunDirection; // 帧级光照与大气数据（均免透视插值）
+flat VARYING vec3 vMoonDirection;
+flat VARYING vec3 vLightDirection;
+flat VARYING vec3 vDirectIrradiance;
+flat VARYING vec3 vDirectTransmittance;
+flat VARYING vec3 vSkyAmbient;
+flat VARYING vec3 vHorizon;
 flat VARYING float vSkyLutValid;
 flat VARYING float vBgDecodeScale; // 背景快照解码系数（与 deferred_init 曝光槽位配对）
 flat VARYING float vAfterDeferred;
@@ -55,8 +55,6 @@ void main() {
     vec3 waterDpdx = dFdx(vViewPos);
     vec3 waterDpdy = dFdy(vViewPos);
     vec3 waterFaceNormalW = viewToWorldDirection(normalize(cross(waterDpdx, waterDpdy)));
-    float waveFootprint = max(length(viewToWorldDirection(waterDpdx).xz),
-                              length(viewToWorldDirection(waterDpdy).xz));
 
     if (outsideRenderRegion()) discard;
 
@@ -67,7 +65,7 @@ void main() {
             vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
                                                 vSunDirection, vMoonDirection, vLightDirection, vHorizon,
                                                 vSkyLutValid, vDirectIrradiance, vDirectTransmittance,
-                                                vSkyAmbient, vBgDecodeScale, vJitter, waterFaceNormalW, waveFootprint);
+                                                vSkyAmbient, vBgDecodeScale, vJitter, waterFaceNormalW);
             outColor = vec4(composited, 1.0);
         } else {
             // 玻璃等其余半透明：轻量前向光照，直通 alpha 交硬件混合

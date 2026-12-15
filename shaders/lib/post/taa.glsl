@@ -5,18 +5,26 @@
 #define LIB_POST_TAA_GLSL
 #ifdef STAGE_FRAGMENT
 
+// 返回 xy = 最近邻渲染像素中心坐标，z = 最小原始深度。
 vec3 closestDepthCross(ivec2 pixel, float centerDepth, ivec2 resolution) {
+    ivec2 maxPixel = resolution - 1;
+    int xL = max(pixel.x - 1, 0);
+    int xR = min(pixel.x + 1, maxPixel.x);
+    int yD = max(pixel.y - 1, 0);
+    int yU = min(pixel.y + 1, maxPixel.y);
+
+    float dR = texelFetch(depthtex0, ivec2(xR, pixel.y), 0).r;
+    float dL = texelFetch(depthtex0, ivec2(xL, pixel.y), 0).r;
+    float dU = texelFetch(depthtex0, ivec2(pixel.x, yU), 0).r;
+    float dD = texelFetch(depthtex0, ivec2(pixel.x, yD), 0).r;
+
     ivec2 closestPixel = pixel;
     float closestDepth = centerDepth;
-    for (int i = 0; i < 4; i++) {
-        ivec2 tapPixel = clamp(pixel + taaCrossOffsets[i], ivec2(0), resolution - 1);
-        float tapDepth = texelFetch(depthtex0, tapPixel, 0).r;
-        if (tapDepth < closestDepth) {
-            closestPixel = tapPixel;
-            closestDepth = tapDepth;
-        }
-    }
-    return vec3((vec2(closestPixel) + 0.5) / vec2(resolution), closestDepth);
+    if (dR < closestDepth) { closestPixel = ivec2(xR, pixel.y); closestDepth = dR; }
+    if (dL < closestDepth) { closestPixel = ivec2(xL, pixel.y); closestDepth = dL; }
+    if (dU < closestDepth) { closestPixel = ivec2(pixel.x, yU); closestDepth = dU; }
+    if (dD < closestDepth) { closestPixel = ivec2(pixel.x, yD); closestDepth = dD; }
+    return vec3(vec2(closestPixel) + 0.5, closestDepth);
 }
 
 #ifdef VOXY
@@ -47,53 +55,40 @@ vec3 closestVoxyDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
             isHand = hand;
         }
     }
-    return vec3((vec2(closestPixel) + 0.5) / vec2(resolution), closestDepth);
+    return vec3(vec2(closestPixel) + 0.5, closestDepth);
 }
 #endif
 
 float taaLuma(vec3 color) { return color.x * 0.25 + color.y * 0.5 + color.z * 0.25; }
-vec3 taaTonemap(vec3 color) { return color / (1.0 + taaLuma(color)); }
-vec3 taaRgbToWorking(vec3 color) {
+
+// 利用 invExposure = 1 / exposure 免去逐 tap 乘法：E*ycocg / (1 + E*y) = ycocg / (invE + y)。
+vec3 taaRgbToWorking(vec3 color, float invExposure) {
     vec3 ycocg = rgbToYCoCg(color);
-    return ycocg / (1.0 + ycocg.x);
-}
-vec3 taaWorkingToRgb(vec3 color) {
-    return yCoCgToRgb(color / max(1.0 - color.x, 1e-5));
+    return ycocg / (invExposure + ycocg.x);
 }
 
-// 5-tap 锐化 Catmull-Rom 历史采样：在曝光归一化 Reinhard 压缩域加权以抑制高光振铃。
-vec3 taaSampleHistoryCatmull5(vec2 uv, vec2 texSize, float exposure) {
-    vec2 position = uv * texSize;
-    vec2 centerPosition = floor(position - 0.5) + 0.5;
-    vec2 f = position - centerPosition;
-    vec2 f2 = f * f;
-    vec2 f3 = f2 * f;
+// 同步输出压缩域历史 RGB 与逆映射后的线性 HDR RGB，复用同一次 YCoCg -> RGB 变换。
+vec3 taaFinishWorkingColor(vec3 working, float invExposure, out vec3 outHistoryColor) {
+    vec3 compressedRgb = max(yCoCgToRgb(working), vec3(0.0));
+    outHistoryColor = compressedRgb;
+    return compressedRgb * (invExposure / max(1.0 - working.x, 1e-5));
+}
 
-    float c = TAA_HISTORY_SHARPNESS;
-    vec2 w0 =        -c  * f3 +  2.0 * c         * f2 - c * f;
-    vec2 w1 =  (2.0 - c) * f3 - (3.0 - c)        * f2         + 1.0;
-    vec2 w2 = -(2.0 - c) * f3 + (3.0 -  2.0 * c) * f2 + c * f;
-    vec2 w3 =         c  * f3 -                 c * f2;
+// 将上帧曝光压缩域 YCoCg 精确重映射至本帧曝光压缩域：r*h / (1 + (r - 1)*h.x)。
+vec3 taaRemapHistoryExposure(vec3 ycocg, float exposureRatio) {
+    return ycocg * (exposureRatio / max(1.0 + (exposureRatio - 1.0) * ycocg.x, 1e-5));
+}
 
-    vec2 w12 = w1 + w2;
-    vec2 tc12 = (centerPosition + w2 / w12) / texSize;
-    vec2 tc0 = (centerPosition - 1.0) / texSize;
-    vec2 tc3 = (centerPosition + 2.0) / texSize;
+// 天空历史 1-tap 硬件双线性采样（colortex3.rgb 已存 Reinhard 压缩域）。
+vec3 taaSampleHistoryBilinear(vec2 uv, float exposureRatio) {
+    vec3 compressed = max(textureLod(colortex3, uv, 0.0).rgb, vec3(0.0));
+    return taaRemapHistoryExposure(rgbToYCoCg(compressed), exposureRatio);
+}
 
-    float wt0 = w12.x * w0.y;
-    float wt1 = w0.x  * w12.y;
-    float wt2 = w12.x * w12.y;
-    float wt3 = w3.x  * w12.y;
-    float wt4 = w12.x * w3.y;
-
-    vec3 s0 = taaTonemap(max(textureLod(colortex3, vec2(tc12.x, tc0.y),  0.0).rgb, vec3(0.0)) * exposure);
-    vec3 s1 = taaTonemap(max(textureLod(colortex3, vec2(tc0.x,  tc12.y), 0.0).rgb, vec3(0.0)) * exposure);
-    vec3 s2 = taaTonemap(max(textureLod(colortex3, vec2(tc12.x, tc12.y), 0.0).rgb, vec3(0.0)) * exposure);
-    vec3 s3 = taaTonemap(max(textureLod(colortex3, vec2(tc3.x,  tc12.y), 0.0).rgb, vec3(0.0)) * exposure);
-    vec3 s4 = taaTonemap(max(textureLod(colortex3, vec2(tc12.x, tc3.y),  0.0).rgb, vec3(0.0)) * exposure);
-
-    vec3 result = (s0 * wt0 + s1 * wt1 + s2 * wt2 + s3 * wt3 + s4 * wt4) / (wt0 + wt1 + wt2 + wt3 + wt4);
-    return rgbToYCoCg(max(result, vec3(0.0)));
+// 几何历史 5-tap 硬件双线性锐化 Catmull-Rom 采样（复用 colortex3.rgb 压缩域消除高反差运动白边）。
+vec3 taaSampleHistoryCatmull5(vec2 uv, vec2 texSize, float exposureRatio) {
+    vec3 compressed = max(catmullRom5Rgb(colortex3, uv, texSize, TAA_HISTORY_SHARPNESS), vec3(0.0));
+    return taaRemapHistoryExposure(rgbToYCoCg(compressed), exposureRatio);
 }
 
 struct TaaNeighborhood {
@@ -105,21 +100,20 @@ struct TaaNeighborhood {
 #endif
 };
 
-// Lanczos2 多项式近似权重（支撑半径 2）。
-float taaLanczosWeight(float radiusSq) {
-    if (radiusSq >= 4.0) return 0.0;
+// Lanczos2 多项式近似权重（无分支版，调用方保证 radiusSq < 4.0）。
+float taaLanczosWeightUnchecked(float radiusSq) {
     float a = 0.4 * radiusSq - 1.0;
     float b = 0.25 * radiusSq - 1.0;
     return (1.5625 * a * a - 0.5625) * b * b;
 }
 
-#ifdef TAAU
-// 高反差边缘的历史盒颜色容差，带绝对上限。
-float taaHistoryBoundMargin(float span, float edgeContrast) {
-    return min(max(span * TAAU_HISTORY_MARGIN_SCALE, TAAU_HISTORY_MARGIN_FLOOR),
-               TAAU_HISTORY_MARGIN_MAX) * edgeContrast;
+// Lanczos2 多项式近似权重（支撑半径 2）。
+float taaLanczosWeight(float radiusSq) {
+    if (radiusSq >= 4.0) return 0.0;
+    return taaLanczosWeightUnchecked(radiusSq);
 }
 
+#ifdef TAAU
 struct TaaReconstruction {
     vec3 color;
     float weight;
@@ -133,13 +127,12 @@ struct TaaReconstruction {
 #endif
 };
 
-// 累加单个 3x3 重建采样点并记录原始极值与正权重统计。
-vec3 taaAccumulateTap(ivec2 centerPixel, ivec2 offset, vec2 delta,
-                      ivec2 resolution, float exposure,
-                      inout TaaReconstruction acc) {
-    ivec2 tapPixel = clamp(centerPixel + offset, ivec2(0), resolution - 1);
-    vec3 color = taaRgbToWorking(max(texelFetch(colortex6, tapPixel, 0).rgb, vec3(0.0)) * exposure);
-    float weight = taaLanczosWeight(dot(delta, delta) * TAAU_KERNEL_BIAS * TAAU_KERNEL_BIAS);
+// 将单个外侧重建样本折叠进 Lanczos 累加器与相位连续边界，控制活跃寄存器峰值。
+void taaFoldOuterTap(vec3 rawColor, float radiusSq, float invExposure,
+                     vec3 anchorMean, float boundWeight,
+                     inout TaaReconstruction acc, inout TaaNeighborhood stats) {
+    vec3 color = taaRgbToWorking(rawColor, invExposure);
+    float weight = taaLanczosWeight(radiusSq);
 #ifdef TAAU_HISTORY_RAW_BOUNDS
     acc.rawLo = min(acc.rawLo, color);
     acc.rawHi = max(acc.rawHi, color);
@@ -151,107 +144,113 @@ vec3 taaAccumulateTap(ivec2 centerPixel, ivec2 offset, vec2 delta,
     acc.maxPositive = max(acc.maxPositive, positiveWeight);
     acc.sumPositive += positiveWeight;
 #endif
-    return color;
+    vec3 boundColor = mix(anchorMean, color, boundWeight);
+    stats.lo = min(stats.lo, boundColor);
+    stats.hi = max(stats.hi, boundColor);
 }
 
-// 将工作空间颜色钳制回非负 RGB 后重新映射，消除负瓣导致的非法色。
+// 仅当负瓣导致非法负 RGB 时重投影回非负域，绝大多数像素直通免除除法。
 vec3 taaSanitizeWorkingColor(vec3 color) {
     vec3 rawRgb = yCoCgToRgb(color);
+    if (min(rawRgb.r, min(rawRgb.g, rawRgb.b)) >= 0.0) return color;
     vec3 positiveRgb = max(rawRgb, vec3(0.0));
     float denominator = max(1.0 - color.x, 1e-5) + taaLuma(positiveRgb);
     return rgbToYCoCg(positiveRgb / denominator);
 }
 
-// 3x3 相位感知重建：用最近 2x2 双线性锚点平滑收回外侧样本以去振铃，同时维护历史颜色盒。
-vec3 taaReconstruct(vec2 position, ivec2 resolution, float exposure,
+// 3x3 相位感知重建：天空走 2x2 双线性快速路径；几何用双线性锚点平滑收回外侧样本以去振铃。
+vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isSky,
                     out TaaNeighborhood stats, out float confidence) {
     vec2 p = position - 0.5;
     ivec2 centerPixel = ivec2(floor(p + 0.5));
     vec2 phase = p - vec2(centerPixel);
     ivec2 toward = ivec2(phase.x >= 0.0 ? 1 : -1, phase.y >= 0.0 ? 1 : -1);
-    // 轴向偏移顺序：外侧、中心、朝相位侧。
-    vec3 dx = vec3(-float(toward.x), 0.0, float(toward.x)) - phase.x;
-    vec3 dy = vec3(-float(toward.y), 0.0, float(toward.y)) - phase.y;
-    float boundX = 1.0 - smoothstep(1.0, 1.5, abs(dx.x));
-    float boundY = 1.0 - smoothstep(1.0, 1.5, abs(dy.x));
-    TaaReconstruction acc;
-    acc.color = vec3(0.0);
-    acc.weight = 0.0;
-#ifndef TAA_FIXED_BLEND
-    acc.maxPositive = 0.0;
-    acc.sumPositive = 0.0;
-#endif
-#ifdef TAAU_HISTORY_RAW_BOUNDS
-    acc.rawLo = vec3(1e20);
-    acc.rawHi = vec3(-1e20);
-#endif
-    vec3 c00 = taaAccumulateTap(centerPixel, ivec2(0, 0),
-                                vec2(dx.y, dy.y), resolution, exposure, acc);
-    vec3 c10 = taaAccumulateTap(centerPixel, ivec2(toward.x, 0),
-                                vec2(dx.z, dy.y), resolution, exposure, acc);
-    vec3 c01 = taaAccumulateTap(centerPixel, ivec2(0, toward.y),
-                                vec2(dx.y, dy.z), resolution, exposure, acc);
-    vec3 c11 = taaAccumulateTap(centerPixel, ivec2(toward.x, toward.y),
-                                vec2(dx.z, dy.z), resolution, exposure, acc);
+
+    ivec2 maxPixel = resolution - 1;
+    int x0 = clamp(centerPixel.x, 0, maxPixel.x);
+    int xP = clamp(centerPixel.x + toward.x, 0, maxPixel.x);
+    int y0 = clamp(centerPixel.y, 0, maxPixel.y);
+    int yP = clamp(centerPixel.y + toward.y, 0, maxPixel.y);
+
+    // composite2 已保证 colortex6.rgb 非负，此处省去逐 tap max(..., 0.0)
+    vec3 c00 = taaRgbToWorking(texelFetch(colortex6, ivec2(x0, y0), 0).rgb, invExposure);
+    vec3 c10 = taaRgbToWorking(texelFetch(colortex6, ivec2(xP, y0), 0).rgb, invExposure);
+    vec3 c01 = taaRgbToWorking(texelFetch(colortex6, ivec2(x0, yP), 0).rgb, invExposure);
+    vec3 c11 = taaRgbToWorking(texelFetch(colortex6, ivec2(xP, yP), 0).rgb, invExposure);
+
     stats.lo = min(min(c00, c10), min(c01, c11));
     stats.hi = max(max(c00, c10), max(c01, c11));
     vec2 bilerpT = abs(phase);
     vec3 anchorMean = mix(mix(c00, c10, bilerpT.x), mix(c01, c11, bilerpT.x), bilerpT.y);
-    vec3 outer0 = taaAccumulateTap(centerPixel, ivec2(-toward.x, -toward.y),
-                                    vec2(dx.x, dy.x), resolution, exposure, acc);
-    vec3 outer1 = taaAccumulateTap(centerPixel, ivec2(0, -toward.y),
-                                    vec2(dx.y, dy.x), resolution, exposure, acc);
-    vec3 outer2 = taaAccumulateTap(centerPixel, ivec2(toward.x, -toward.y),
-                                    vec2(dx.z, dy.x), resolution, exposure, acc);
-    vec3 outer3 = taaAccumulateTap(centerPixel, ivec2(-toward.x, 0),
-                                    vec2(dx.x, dy.y), resolution, exposure, acc);
-    vec3 outer4 = taaAccumulateTap(centerPixel, ivec2(-toward.x, toward.y),
-                                    vec2(dx.x, dy.z), resolution, exposure, acc);
-    // 外侧样本按相位平滑收回双线性锚点，保持边界连续。
-    {
-        vec3 boundColor = mix(anchorMean, outer0, boundX * boundY);
-        stats.lo = min(stats.lo, boundColor);
-        stats.hi = max(stats.hi, boundColor);
-    }
-    {
-        vec3 boundColor = mix(anchorMean, outer1, boundY);
-        stats.lo = min(stats.lo, boundColor);
-        stats.hi = max(stats.hi, boundColor);
-    }
-    {
-        vec3 boundColor = mix(anchorMean, outer2, boundY);
-        stats.lo = min(stats.lo, boundColor);
-        stats.hi = max(stats.hi, boundColor);
-    }
-    {
-        vec3 boundColor = mix(anchorMean, outer3, boundX);
-        stats.lo = min(stats.lo, boundColor);
-        stats.hi = max(stats.hi, boundColor);
-    }
-    {
-        vec3 boundColor = mix(anchorMean, outer4, boundX);
-        stats.lo = min(stats.lo, boundColor);
-        stats.hi = max(stats.hi, boundColor);
-    }
-#ifdef TAA_FIXED_BLEND
-    confidence = 1.0;
-#else
-    confidence = clamp(acc.maxPositive / max(acc.sumPositive, 1e-5), 0.0, 1.0);
+
+    vec3 current;
+    if (isSky) {
+        confidence = 1.0;
+        current = anchorMean;
+    } else {
+        // 轴向偏移顺序：外侧、中心、朝相位侧；预计算缩放平方距离，内侧 4 点恒满足 r^2 <= 3.645 < 4.0。
+        vec3 dx = vec3(-float(toward.x), 0.0, float(toward.x)) - phase.x;
+        vec3 dy = vec3(-float(toward.y), 0.0, float(toward.y)) - phase.y;
+        const float biasSq = TAAU_KERNEL_BIAS * TAAU_KERNEL_BIAS;
+        vec3 dx2 = dx * dx * biasSq;
+        vec3 dy2 = dy * dy * biasSq;
+        float boundX = 1.0 - smoothstep(1.0, 1.5, abs(dx.x));
+        float boundY = 1.0 - smoothstep(1.0, 1.5, abs(dy.x));
+
+        float w00 = taaLanczosWeightUnchecked(dx2.y + dy2.y);
+        float w10 = taaLanczosWeightUnchecked(dx2.z + dy2.y);
+        float w01 = taaLanczosWeightUnchecked(dx2.y + dy2.z);
+        float w11 = taaLanczosWeightUnchecked(dx2.z + dy2.z);
+
+        TaaReconstruction acc;
+        acc.color = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+        acc.weight = w00 + w10 + w01 + w11;
+#ifndef TAA_FIXED_BLEND
+        float p00 = max(w00, 0.0);
+        float p10 = max(w10, 0.0);
+        float p01 = max(w01, 0.0);
+        float p11 = max(w11, 0.0);
+        acc.maxPositive = max(max(p00, p10), max(p01, p11));
+        acc.sumPositive = p00 + p10 + p01 + p11;
 #endif
-    vec3 current = acc.weight > 1e-3 ? acc.color / acc.weight : anchorMean;
-    // 当前帧用相位连续边界去振铃；历史盒按宏采用原始九点范围并叠加高反差余量。
-    current = taaSanitizeWorkingColor(clamp(current, stats.lo, stats.hi));
 #ifdef TAAU_HISTORY_RAW_BOUNDS
-    stats.lo = acc.rawLo;
-    stats.hi = acc.rawHi;
+        acc.rawLo = stats.lo;
+        acc.rawHi = stats.hi;
 #endif
+
+        // 分两批并行拉取外侧 5 tap（3+2），兼顾纹理延迟隐藏与低寄存器峰值。
+        int xM = clamp(centerPixel.x - toward.x, 0, maxPixel.x);
+        int yM = clamp(centerPixel.y - toward.y, 0, maxPixel.y);
+        vec3 raw0 = texelFetch(colortex6, ivec2(xM, yM), 0).rgb;
+        vec3 raw1 = texelFetch(colortex6, ivec2(x0, yM), 0).rgb;
+        vec3 raw2 = texelFetch(colortex6, ivec2(xP, yM), 0).rgb;
+        taaFoldOuterTap(raw0, dx2.x + dy2.x, invExposure, anchorMean, boundX * boundY, acc, stats);
+        taaFoldOuterTap(raw1, dx2.y + dy2.x, invExposure, anchorMean, boundY,          acc, stats);
+        taaFoldOuterTap(raw2, dx2.z + dy2.x, invExposure, anchorMean, boundY,          acc, stats);
+
+        vec3 raw3 = texelFetch(colortex6, ivec2(xM, y0), 0).rgb;
+        vec3 raw4 = texelFetch(colortex6, ivec2(xM, yP), 0).rgb;
+        taaFoldOuterTap(raw3, dx2.x + dy2.y, invExposure, anchorMean, boundX,          acc, stats);
+        taaFoldOuterTap(raw4, dx2.x + dy2.z, invExposure, anchorMean, boundX,          acc, stats);
+
+#ifdef TAA_FIXED_BLEND
+        confidence = 1.0;
+#else
+        confidence = clamp(acc.maxPositive / max(acc.sumPositive, 1e-5), 0.0, 1.0);
+#endif
+        current = acc.weight > 1e-3 ? acc.color / acc.weight : anchorMean;
+        // 当前帧用相位连续边界去振铃；历史盒按宏采用原始九点范围并叠加高反差余量。
+        current = taaSanitizeWorkingColor(clamp(current, stats.lo, stats.hi));
+#ifdef TAAU_HISTORY_RAW_BOUNDS
+        stats.lo = acc.rawLo;
+        stats.hi = acc.rawHi;
+#endif
+    }
 #ifdef TAAU_HISTORY_BOUND_SLACK
     float boundContrast = smoothstep(TAAU_EDGE_CONTRAST_LOW, TAAU_EDGE_CONTRAST_HIGH,
                                      stats.hi.x - stats.lo.x);
-    vec3 boundSpan = stats.hi - stats.lo;
-    vec3 margin = vec3(taaHistoryBoundMargin(boundSpan.x, boundContrast),
-                       taaHistoryBoundMargin(boundSpan.y, boundContrast),
-                       taaHistoryBoundMargin(boundSpan.z, boundContrast));
+    vec3 margin = clamp((stats.hi - stats.lo) * TAAU_HISTORY_MARGIN_SCALE,
+                        vec3(TAAU_HISTORY_MARGIN_FLOOR), vec3(TAAU_HISTORY_MARGIN_MAX)) * boundContrast;
     // 限制 Reinhard 亮度不超过 1，防止逆映射在高曝光处发散。
     stats.lo -= margin;
     stats.hi.yz += margin.yz;
@@ -261,21 +260,24 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float exposure,
     return current;
 }
 #else
-TaaNeighborhood taaCrossStatistics(ivec2 pixel, ivec2 resolution, float exposure, out vec3 centerColor) {
+TaaNeighborhood taaCrossStatistics(ivec2 pixel, ivec2 resolution, float invExposure, out vec3 centerColor) {
     TaaNeighborhood stats;
-    vec3 center = taaRgbToWorking(max(texelFetch(colortex6, pixel, 0).rgb, vec3(0.0)) * exposure);
+    ivec2 maxPixel = resolution - 1;
+    int xL = max(pixel.x - 1, 0);
+    int xR = min(pixel.x + 1, maxPixel.x);
+    int yD = max(pixel.y - 1, 0);
+    int yU = min(pixel.y + 1, maxPixel.y);
+
+    vec3 center = taaRgbToWorking(texelFetch(colortex6, pixel, 0).rgb, invExposure);
+    vec3 cR = taaRgbToWorking(texelFetch(colortex6, ivec2(xR, pixel.y), 0).rgb, invExposure);
+    vec3 cL = taaRgbToWorking(texelFetch(colortex6, ivec2(xL, pixel.y), 0).rgb, invExposure);
+    vec3 cU = taaRgbToWorking(texelFetch(colortex6, ivec2(pixel.x, yU), 0).rgb, invExposure);
+    vec3 cD = taaRgbToWorking(texelFetch(colortex6, ivec2(pixel.x, yD), 0).rgb, invExposure);
     centerColor = center;
-    vec3 m1 = center;
-    vec3 m2 = center * center;
-    stats.lo = center;
-    stats.hi = center;
-    for (int i = 0; i < 4; i++) {
-        vec3 color = taaRgbToWorking(max(texelFetch(colortex6, clamp(pixel + taaCrossOffsets[i], ivec2(0), resolution - 1), 0).rgb, vec3(0.0)) * exposure);
-        m1 += color;
-        m2 += color * color;
-        stats.lo = min(stats.lo, color);
-        stats.hi = max(stats.hi, color);
-    }
+    vec3 m1 = center + cR + cL + cU + cD;
+    vec3 m2 = center * center + cR * cR + cL * cL + cU * cU + cD * cD;
+    stats.lo = min(center, min(min(cR, cL), min(cU, cD)));
+    stats.hi = max(center, max(max(cR, cL), max(cU, cD)));
     stats.mean = m1 * 0.2;
     stats.sigma = sqrt(max(m2 * 0.2 - stats.mean * stats.mean, vec3(0.0)));
     return stats;
@@ -305,45 +307,57 @@ float taaDepthRangeTolerance(float expectedLinearDepth) {
     return max(expectedLinearDepth * TAA_DEPTH_LINEAR_REL_TOL, TAA_DEPTH_LINEAR_ABS_TOL);
 }
 
-// 线性观察深度 3x3 区间校验：隔离天空哨兵，满足预期区间即早退。
+// 线性观察深度区间校验：中心 1-tap 快速路径 + 未命中时并行 4 十字采样，避免串行纹理停顿。
 float taaHistoryDepthRangeConfidence(vec2 historyUV, vec2 viewSize,
                                      float expectedLinearDepth, bool isSky) {
     const float skyThreshold = TAA_DEPTH_SENTINEL * 0.999;
     ivec2 maxPixel = ivec2(viewSize) - 1;
     ivec2 centerPixel = clamp(ivec2(historyUV * viewSize), ivec2(0), maxPixel);
     float centerDepth = texelFetch(colortex3, centerPixel, 0).a;
+
+    float tol = 0.0;
     if (isSky) {
         if (centerDepth >= skyThreshold) return 1.0;
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                if (x == 0 && y == 0) continue;
-                ivec2 tapPixel = clamp(centerPixel + ivec2(x, y), ivec2(0), maxPixel);
-                if (texelFetch(colortex3, tapPixel, 0).a >= skyThreshold) return 1.0;
-            }
-        }
-        return 0.0;
-    }
-    if (expectedLinearDepth <= 0.0 || expectedLinearDepth >= skyThreshold) return 0.0;
-    float tol = taaDepthRangeTolerance(expectedLinearDepth);
-    float depthMin = TAA_DEPTH_SENTINEL;
-    float depthMax = 0.0;
-    if (centerDepth > 0.0 && centerDepth < skyThreshold) {
-        if (abs(centerDepth - expectedLinearDepth) <= tol) return 1.0;
-        depthMin = centerDepth;
-        depthMax = centerDepth;
-    }
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            if (x == 0 && y == 0) continue;
-            ivec2 tapPixel = clamp(centerPixel + ivec2(x, y), ivec2(0), maxPixel);
-            float depth = texelFetch(colortex3, tapPixel, 0).a;
-            if (depth <= 0.0 || depth >= skyThreshold) continue;
-            depthMin = min(depthMin, depth);
-            depthMax = max(depthMax, depth);
-            if (expectedLinearDepth >= depthMin - tol && expectedLinearDepth <= depthMax + tol) return 1.0;
+    } else {
+        if (expectedLinearDepth <= 0.0 || expectedLinearDepth >= skyThreshold) return 0.0;
+        tol = taaDepthRangeTolerance(expectedLinearDepth);
+        if (centerDepth > 0.0 && centerDepth < skyThreshold
+            && abs(centerDepth - expectedLinearDepth) <= tol) {
+            return 1.0;
         }
     }
-    return 0.0;
+
+    // 仅中心未命中时一次性并行发射 4 十字采样，保持完整内存级并行度。
+    int xL = max(centerPixel.x - 1, 0);
+    int xR = min(centerPixel.x + 1, maxPixel.x);
+    int yD = max(centerPixel.y - 1, 0);
+    int yU = min(centerPixel.y + 1, maxPixel.y);
+    vec4 neighborDepths = vec4(
+        texelFetch(colortex3, ivec2(xR, centerPixel.y), 0).a,
+        texelFetch(colortex3, ivec2(xL, centerPixel.y), 0).a,
+        texelFetch(colortex3, ivec2(centerPixel.x, yU), 0).a,
+        texelFetch(colortex3, ivec2(centerPixel.x, yD), 0).a
+    );
+
+    if (isSky) {
+        return max(max(neighborDepths.x, neighborDepths.y),
+                   max(neighborDepths.z, neighborDepths.w)) >= skyThreshold ? 1.0 : 0.0;
+    }
+
+    bool centerValid = centerDepth > 0.0 && centerDepth < skyThreshold;
+    float depthMin = centerValid ? centerDepth : TAA_DEPTH_SENTINEL;
+    float depthMax = centerValid ? centerDepth : 0.0;
+    bvec4 valid = bvec4(
+        neighborDepths.x > 0.0 && neighborDepths.x < skyThreshold,
+        neighborDepths.y > 0.0 && neighborDepths.y < skyThreshold,
+        neighborDepths.z > 0.0 && neighborDepths.z < skyThreshold,
+        neighborDepths.w > 0.0 && neighborDepths.w < skyThreshold
+    );
+    vec4 minCandidates = mix(vec4(TAA_DEPTH_SENTINEL), neighborDepths, valid);
+    vec4 maxCandidates = mix(vec4(0.0), neighborDepths, valid);
+    depthMin = min(depthMin, min(min(minCandidates.x, minCandidates.y), min(minCandidates.z, minCandidates.w)));
+    depthMax = max(depthMax, max(max(maxCandidates.x, maxCandidates.y), max(maxCandidates.z, maxCandidates.w)));
+    return (expectedLinearDepth >= depthMin - tol && expectedLinearDepth <= depthMax + tol) ? 1.0 : 0.0;
 }
 #endif
 
@@ -395,9 +409,9 @@ vec3 taaRectifyHistory(vec3 history, TaaNeighborhood stats, float motion,
 #endif
 }
 
-// TAA / TAAU 主解析入口，输出线性 RGB、本帧观察深度与可选诊断标量。
-vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float exposure,
-                out float outHistoryDepth, out float debugValue) {
+// TAA / TAAU 主解析入口，输出线性 RGB、压缩域历史 RGB、本帧观察深度与可选诊断标量。
+vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float exposureRatio,
+                out vec3 outHistoryColor, out float outHistoryDepth, out float debugValue) {
     debugValue = 0.0;
 #if TAA_DEBUG_VIEW == 2
     debugValue = 1.0;
@@ -422,52 +436,61 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float exposure,
     bool isSky = closest.z >= 1.0;
     bool isHand = closest.z < TAA_HAND_DEPTH;
 #endif
-    TaaNeighborhood stats;
-    float upsampleConfidence = 1.0;
-#ifdef TAAU
-    vec3 current = taaReconstruct(sourcePosition, renderRes, exposure, stats, upsampleConfidence);
-#else
-    // 原生分辨率直接复用中心样本，靠多相位抖动实现时间抗锯齿。
-    vec3 current;
-    stats = taaCrossStatistics(renderPixel, renderRes, exposure, current);
-#endif
-    // 去抖还原至未抖动视场域以重建视图位置。
-#ifdef TAAU
-    vec2 anchorUV = applyInverseJitter(closest.xy * renderResF / viewSize, jitterUV);
-#else
-    vec2 anchorUV = applyInverseJitter(closest.xy, jitterUV);
-#endif
+    // 紧跟深度查询完成重投影，避免 closest / anchorViewPos 跨过重建阶段占用寄存器。
+    vec2 anchorUV = applyInverseJitter(closest.xy / viewSize, jitterUV);
 #ifndef VOXY
     vec3 anchorViewPos = screenToViewCanonical(anchorUV, closest.z);
 #endif
-    float linearDepth = isSky ? TAA_DEPTH_SENTINEL : min(-anchorViewPos.z, TAA_DEPTH_SENTINEL * 0.99);
-    outHistoryDepth = linearDepth;
-    vec4 previousClip;
-    float expectedLinearDepth = TAA_DEPTH_SENTINEL;
-    if (isSky) {
-        previousClip = gbufferPreviousProjection * gbufferPreviousModelView * vec4(viewToWorldDirection(anchorViewPos), 0.0);
-    } else {
-        vec3 cameraDelta = isHand ? vec3(0.0) : cameraPosition - previousCameraPosition;
-        vec4 previousView = gbufferPreviousModelView * vec4(viewToRelativeWorld(anchorViewPos) + cameraDelta, 1.0);
-        expectedLinearDepth = -previousView.z;
-        previousClip = gbufferPreviousProjection * previousView;
-    }
-    vec2 previousUV = previousClip.xy / max(previousClip.w, 1e-5) * 0.5 + 0.5;
+    outHistoryDepth = isSky ? TAA_DEPTH_SENTINEL : min(-anchorViewPos.z, TAA_DEPTH_SENTINEL * 0.99);
+
+    // 顺序两次 mat3*vec3 + 典则投影：无额外 varying 压力，且在无标量单元的老核显/老卡上同样省去一半乘加。
+    vec3 relWorld = mat3(gbufferModelViewInverse) * anchorViewPos
+                  + (isSky ? vec3(0.0) : gbufferModelViewInverse[3].xyz
+                                       + (isHand ? vec3(0.0) : cameraPosition - previousCameraPosition));
+    vec3 prevView = mat3(gbufferPreviousModelView) * relWorld
+                  + (isSky ? vec3(0.0) : gbufferPreviousModelView[3].xyz);
+    float expectedLinearDepth = isSky ? TAA_DEPTH_SENTINEL : -prevView.z;
+    float prevClipW = -prevView.z;
+    vec2 prevClipXY = vec2(gbufferPreviousProjection[0].x, gbufferPreviousProjection[1].y) * prevView.xy
+                    + gbufferPreviousProjection[2].xy * prevView.z;
+    vec2 previousUV = prevClipXY / max(prevClipW, 1e-5) * 0.5 + 0.5;
     vec2 velocity = anchorUV - previousUV;
     vec2 historyUV = uv - velocity;
-    bool invalid = previousClip.w <= 0.0 || any(lessThan(historyUV, vec2(0.0))) || any(greaterThan(historyUV, vec2(1.0)));
-    if (invalid || frameCounter == 0) return max(taaWorkingToRgb(current) / exposure, vec3(0.0));
+    bool invalid = prevClipW <= 0.0 || any(lessThan(historyUV, vec2(0.0))) || any(greaterThan(historyUV, vec2(1.0)));
+
+    TaaNeighborhood stats;
+    float upsampleConfidence = 1.0;
+#ifdef TAAU
+    vec3 current = taaReconstruct(sourcePosition, renderRes, invExposure, isSky, stats, upsampleConfidence);
+#else
+    // 原生分辨率直接复用中心样本，靠多相位抖动实现时间抗锯齿。
+    vec3 current;
+    stats = taaCrossStatistics(renderPixel, renderRes, invExposure, current);
+#endif
+    if (invalid || frameCounter == 0) return taaFinishWorkingColor(current, invExposure, outHistoryColor);
+
     float depthConf = 1.0;
 #ifdef TAAU_DEPTH_RANGE_CLIP
     depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, isSky);
+#if TAA_DEBUG_VIEW < 3
+    // 深度完全失配时历史被丢弃（blend == 1.0），直接跳过历史采样与钳制。
+    if (depthConf <= 0.0) {
+#if TAA_DEBUG_VIEW == 1
+        debugValue = 0.0;
+#elif TAA_DEBUG_VIEW == 2
+        debugValue = 1.0;
+#endif
+        return taaFinishWorkingColor(current, invExposure, outHistoryColor);
+    }
+#endif
 #endif
 #ifndef TAA_FIXED_BLEND
     float velocityPx = length(velocity * viewSize);
     float motion = smoothstep(TAA_MOTION_LOW, TAA_MOTION_HIGH, velocityPx);
 #endif
     vec3 history;
-    if (isSky) history = taaRgbToWorking(max(textureLod(colortex3, historyUV, 0.0).rgb, vec3(0.0)) * exposure);
-    else history = taaSampleHistoryCatmull5(historyUV, viewSize, exposure);
+    if (isSky) history = taaSampleHistoryBilinear(historyUV, exposureRatio);
+    else history = taaSampleHistoryCatmull5(historyUV, viewSize, exposureRatio);
 #if TAA_DEBUG_VIEW == 3 || TAA_DEBUG_VIEW == 4
     vec3 unrectifiedHistory = history;
 #endif
@@ -516,7 +539,7 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float exposure,
     debugValue = clamp(length(hardBoundedHistory - history) * TAA_DEBUG_CLIP_GAIN, 0.0, 1.0);
 #endif
     vec3 resolved = mix(history, current, clamp(blend, 0.0, 1.0));
-    return max(taaWorkingToRgb(resolved) / exposure, vec3(0.0));
+    return taaFinishWorkingColor(resolved, invExposure, outHistoryColor);
 }
 
 #endif

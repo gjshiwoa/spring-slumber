@@ -33,13 +33,14 @@
 #endif
 
 // 通用全屏 vsh 传入的帧数据
-in vec2 vJitter;
-in vec3 vSunDirection;
-in vec3 vMoonDirection;
-in vec3 vHorizon;
-in vec3 vDirectIrradiance;
-in vec3 vDirectTransmittance;
-in vec3 vSkyAmbient;
+flat in vec2 vJitter;
+flat in vec3 vSunDirection;
+flat in vec3 vMoonDirection;
+flat in vec3 vLightDirection;
+flat in vec3 vHorizon;
+flat in vec3 vDirectIrradiance;
+flat in vec3 vDirectTransmittance;
+flat in vec3 vSkyAmbient;
 flat in float vSkyLutValid;
 
 layout(location = 0) out vec4 outColor; // colortex6：雾化后的场景颜色
@@ -81,9 +82,9 @@ void main() {
 #endif
     vec3 color = texelFetch(colortex6, pixel, 0).rgb;
 #ifdef WATER_FOG
-    // 水下整屏吸收雾（水下时空气透视与边界雾各自早退）
+    // 水下整屏吸收雾与轻量光柱（水下时空气透视与边界雾各自早退）
     if (isEyeInWater == 1)
-        applyUnderwaterFog(color, viewPos, skyPixel, vDirectIrradiance * vDirectTransmittance, vSkyAmbient);
+        applyUnderwaterFog(color, viewPos, skyPixel, vLightDirection, vDirectIrradiance * vDirectTransmittance, vSkyAmbient);
 #endif
 #ifdef AERIAL_PERSPECTIVE
     // 空气透视仅作用于几何像素，不施加于天空

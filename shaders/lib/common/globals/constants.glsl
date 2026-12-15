@@ -21,7 +21,7 @@ const float LIGHTMAP_SPAN      = 15.0 / 16.0;
 // colortexNFormat 放在注释块内由引擎扫描，避免格式名进入 GLSL 编译
 /*
 const int colortex1Format  = R11F_G11F_B10F; // bloom 金字塔 + 右侧云形状场
-const int colortex3Format  = RGBA16F;        // TAA 历史（rgb=HDR, a=线性深度）
+const int colortex3Format  = RGBA16F;        // TAA 历史（rgb=Reinhard压缩域, a=线性深度）
 const int colortex4Format  = RGBA16;         // gbuffer（albedo+specular）/ 背景快照
 const int colortex5Format  = RGBA16;         // gbuffer（八面体法线+lmcoord）
 const int colortex6Format  = RGBA16F;        // 线性 HDR 主颜色
@@ -115,8 +115,10 @@ const float MIE_PHASE_W       = 0.24075857115188248;
 const float SKY_MS_STRENGTH      = 0.78;
 const vec3  SKY_GROUND_ALBEDO    = vec3(0.10, 0.11, 0.08);
 const float SKY_MS_DIR_BIAS      = 0.28;
-const int   SKY_MS_QUAD_BANDS    = 8;
-const int   SKY_MS_QUAD_AZIMUTHS = 6;
+const int   SKY_MS_SKY_BANDS     = 6;
+const int   SKY_MS_GND_BANDS     = 2;
+const int   SKY_MS_MIE_AZIMUTHS  = 6;
+const int   SKY_MS_GND_AZIMUTHS  = 2;
 const float SKY_MS_CAPTURE_MAX   = 0.9;
 
 // 雨天天空调制（sky-view LUT 与 aerial LUT 共用）
@@ -184,20 +186,29 @@ const float CLOUDS_2D_COVERAGE_COMP     = -0.06;
 const float CLOUDS_2D_COVERAGE_RAIN     = 0.92;
 const float CLOUDS_2D_UV_SCALE          = 245.0;
 const float CLOUDS_2D_MACRO_SCALE       = 0.25;
+const float CLOUDS_2D_WARP_SCALE        = 1.35;
 const float CLOUDS_2D_DETAIL_SCALE      = 2.83;
 const float CLOUDS_2D_MICRO_SCALE       = 5.47;
+const float CLOUDS_2D_FINE_SCALE        = 10.61;
 const vec2  CLOUDS_2D_CIRRUS_SCALE      = vec2(82.0, 112.0);
 const mat2  CLOUDS_2D_WIND_ROT          = mat2( 0.8829476, -0.4694716, 0.4694716, 0.8829476);
+const mat2  CLOUDS_2D_WARP_ROT          = mat2( 0.9271839,  0.3746066, -0.3746066, 0.9271839);
 const mat2  CLOUDS_2D_DETAIL_ROT        = mat2( 0.80,  0.60, -0.60,  0.80);
 const mat2  CLOUDS_2D_MICRO_ROT         = mat2(-0.36, -0.93295,  0.93295, -0.36);
+const mat2  CLOUDS_2D_FINE_ROT          = mat2( 0.5446390, -0.8386706, 0.8386706, 0.5446390);
 const float CLOUDS_2D_SPEED             = 0.0012;
 const float CLOUDS_2D_WEATHER_CONTRAST  = 0.42;
-const float CLOUDS_2D_FLOW_WARP         = 0.018;
-const float CLOUDS_2D_EROSION           = 0.56;
+const float CLOUDS_2D_FLOW_WARP         = 0.020; // 宏观气流弯曲幅度
+const float CLOUDS_2D_SWIRL_WARP        = 0.023; // 云体中尺度涡旋扭曲幅度（baseUv 域）
+const float CLOUDS_2D_DETAIL_WARP       = 0.032; // 细尺度棉絮轻度卷曲幅度（micro/fine 域）
+const float CLOUDS_2D_EROSION           = 0.58;
+const float CLOUDS_2D_DETAIL_SUN_OFFSET = 0.018; // 云冠棉絮向日微探针偏移（detailUv 域）
 const float CLOUDS_2D_SIGMA             = 0.0046;
 const float CLOUDS_2D_CIRRUS_STRENGTH   = 0.24;
 const float CLOUDS_2D_DETAIL_FADE_START = 22000.0;
 const float CLOUDS_2D_DETAIL_FADE_END   = 105000.0;
+const float CLOUDS_2D_FINE_FADE_START   = 14000.0;
+const float CLOUDS_2D_FINE_FADE_END     = 52000.0;
 const float CLOUDS_2D_PHASE_G1          = 0.48;
 const float CLOUDS_2D_PHASE_G2          = -0.22;
 const float CLOUDS_2D_PHASE_FWD_W       = 0.30;
@@ -287,7 +298,7 @@ const float WAVING_GUST_SPEED  = 12.0;
 // ---- Bloom ----
 // 泛光合成强度（tonemap 前线性加法）
 #define BLOOM_STRENGTH 0.075 // [0.0 0.04 0.075 0.12 0.18]
-const float BLOOM_UW_STRENGTH_MULT = 10.0; // 水下泛光倍率
+const float BLOOM_UW_STRENGTH_MULT = 2.0; // 水下泛光倍率（柔和晕光而不冲灰暗部）
 const float BLOOM_BLUR_STEP        = 1.0;
 const float BLOOM_UPSAMPLE_RADIUS  = 1.0;
 const float BLOOM_WEIGHTS[6]       = float[6](0.70, 0.85, 0.95, 1.05, 1.15, 1.30);
@@ -431,9 +442,12 @@ const vec3 MIN_AMBIENT = vec3(0.0035, 0.0040, 0.0055);
 const vec3 END_SKY_AMBIENT = PI * DIMENSION_SKY_COLOR;
 #endif
 
-// 直射天光门（防止洞穴 / 深室内超距漏光）
+// 直射天光门（陆地防止洞穴 / 深室内超距漏光；水下浅中水保通透、深水随天光平滑衰减）
 const float DIRECT_SKYLIGHT_GATE_LOW  = 0.05;
 const float DIRECT_SKYLIGHT_GATE_HIGH = 0.10;
+const float DIRECT_SKYLIGHT_UW_LOW    = 0.0;
+const float DIRECT_SKYLIGHT_UW_HIGH   = 0.65;
+const float DIRECT_SKYLIGHT_GATE_EPS  = 1e-6;
 
 // 直射 GGX 高光（消费 labPBR 高光贴图）
 #define DIRECT_SPECULAR
@@ -453,46 +467,59 @@ const float shadowDistance           = 128.0; // [64.0 96.0 128.0 192.0 256.0]
 const float shadowDistanceRenderMul  = 1.0;
 // 太阳轨迹倾角（度）
 const float sunPathRotation          = -30.0; // [-40.0 -30.0 -20.0 -10.0 0.0 10.0 20.0 30.0 40.0]
-const bool  shadowHardwareFiltering0 = true;  // shadowtex0 硬件 PCF，shadowtex1 保持裸深度
+const bool  shadowHardwareFiltering0 = true;  // shadowtex0 硬件 PCF
+const bool  shadowHardwareFiltering1 = true;  // shadowtex1 硬件 PCF（仅不透明深度比较）
 const int   noiseTextureResolution   = 256;
 const float SHADOW_DISTORT_FACTOR    = 0.85;
 const float SHADOW_DEPTH_SCALE       = 0.2;
 const int   SHADOW_PCF_SAMPLES       = 12;
 const int   SHADOW_PCF_SAMPLES_LOW   = 6;
 const float SHADOW_PCF_LOW_TIER_TEXELS = 2.5;
-// 预计算黄金螺旋 PCF 基准方向
-const vec2 SHADOW_PCF_DIRS[SHADOW_PCF_SAMPLES] = vec2[SHADOW_PCF_SAMPLES](
-    vec2( 1.000000000,  0.000000000),
-    vec2(-0.737368878,  0.675490294),
-    vec2( 0.087425725, -0.996171041),
-    vec2( 0.608438860,  0.793600752),
-    vec2(-0.984713485, -0.174181950),
-    vec2( 0.843755295, -0.536728053),
-    vec2(-0.259604305,  0.965715074),
-    vec2(-0.460907025, -0.887448429),
-    vec2( 0.939321296,  0.343038631),
-    vec2(-0.924345556,  0.381556408),
-    vec2( 0.423845995, -0.905734273),
-    vec2( 0.299283864,  0.954164120)
+// 预烘焙黄金螺旋 PCF 偏移（含径向分布 sqrt((i + 0.5) / N)，免去循环内每 tap sqrt）
+// [0..11] = 12-tap 高档两批，[12..17] = 6-tap 低档单批，统一单循环查表避免 3 倍内联膨胀
+const vec2 SHADOW_PCF_OFFSETS[SHADOW_PCF_SAMPLES + SHADOW_PCF_SAMPLES_LOW] = vec2[SHADOW_PCF_SAMPLES + SHADOW_PCF_SAMPLES_LOW](
+    vec2( 0.204124145,  0.000000000),
+    vec2(-0.260699267,  0.238821884),
+    vec2( 0.039904201, -0.454687792),
+    vec2( 0.328594540,  0.428593391),
+    vec2(-0.603011395, -0.106664225),
+    vec2( 0.571225035, -0.363366610),
+    vec2(-0.191063595,  0.710747050),
+    vec2(-0.364378997, -0.701589585),
+    vec2( 0.790556672,  0.288710029),
+    vec2(-0.822442486,  0.339492302),
+    vec2( 0.396471625, -0.847236833),
+    vec2( 0.292982445,  0.934074204),
+    vec2( 0.288675135,  0.000000000),
+    vec2(-0.368684439,  0.337745147),
+    vec2( 0.056433063, -0.643025642),
+    vec2( 0.464702855,  0.606122586),
+    vec2(-0.852786893, -0.150845994),
+    vec2( 0.807834192, -0.513877987)
 );
 const float SHADOW_RADIUS_BASE = 0.25;
 const float SHADOW_RADIUS_DIST = 2.0;
 const float SHADOW_BIAS_NORMAL = 0.05;
 const float SHADOW_BIAS_DEPTH  = 0.00005;
 
-// 水焦散（shadow pass 写入 shadowcolor0，a 通道标记水面）
+// 水焦散（shadow pass 将水面深度写入 shadowcolor0.rg + 水标记 a=0.5，deferred1 端双尺度采样 colortex3 3D 光学焦散纹理）
 #define WATER_CAUSTICS
-const float CAUSTICS_SCALE          = 0.006;
-const mat2  CAUSTICS_ROT            = mat2(0.900447, 0.434966, -0.434966, 0.900447);
-const float CAUSTICS_SQUASH         = 4.0;
-const vec2  CAUSTICS_DRIFT          = vec2(0.0, 0.020);
-const float CAUSTICS_EVOLVE         = 0.8;
-const float CAUSTICS_MOD            = 0.8;
-const float CAUSTICS_POWER          = 3.0;
-const float CAUSTICS_TILT           = 0.2;
-const float CAUSTICS_BASE           = 0.22;
-const float SHADOW_COLOR_WATER_A    = 0.5;
-const float SHADOW_COLOR_WATER_TEST = 0.75;
+const float CAUSTICS_TILE_SIZE        = 7.4;    // 宏观大涌层平铺世界尺寸（格）
+const float CAUSTICS_FINE_TILE_SIZE   = 3.5;    // 微观毛细层平铺世界尺寸（格，塑造粗细变化与细丝分叉）
+const mat2  CAUSTICS_FINE_ROT         = mat2(0.9659258, 0.2588190, -0.2588190, 0.9659258); // +15° 错角旋转
+const vec2  CAUSTICS_WIND_DIR         = vec2(0.5299193, 0.8480481); // 58° 主风向单位向量（与 waves.glsl 同轴）
+const float CAUSTICS_DRIFT_SPEED      = 0.155;  // 宏观层顺风平移速率（平铺/秒，约 1.15 格/秒，原生满帧）
+const float CAUSTICS_FINE_DRIFT_SPEED = 0.250;  // 微观层顺风平移速率（平铺/秒，约 0.88 格/秒，与大涌自然错速）
+const float CAUSTICS_ANIM_SPEED       = 0.16;   // 32 帧共动色散形变速率（周/秒，零跳帧重影）
+const float CAUSTICS_TEX_MAX          = 7.0;    // R8 sqrt 编码解码峰值（与离线烘焙一致）
+const float CAUSTICS_DISPERSION       = 0.0040; // 真纹理 RGB 微色散 UV 偏移（浅滩显现、深水淡出）
+const float CAUSTICS_FOCUS_DEPTH      = 0.85;  // 浅水焦散由零渐聚至满强的水深（格）
+const float CAUSTICS_DEPTH_FADE       = 22.0;  // 深水焦散衰减特征水深（格）
+const float CAUSTICS_DIST_FADE_START  = 28.0;  // 远距焦散柔和淡出起点（格）
+const float CAUSTICS_DIST_FADE_END    = 68.0;  // 远距焦散淡出终点（格）
+const vec3  WATER_SUN_ABSORPTION      = vec3(0.18, 0.045, 0.025); // 阳光穿透水柱的比尔-朗伯吸收系数（每格）
+const float SHADOW_COLOR_WATER_A      = 0.5;
+const float SHADOW_COLOR_WATER_TEST   = 0.75;
 // 水焦散 HDR 重建亮度倍率
 #define WATER_CAUSTICS_BOOST 2.0 // [1.5 2.0 2.8 3.6]
 
@@ -521,26 +548,48 @@ const float SHADOW_SS_FAR_SCALE       = 1.0;
 // ---- 水面与水下雾 ----
 #define WATER_FOG
 #ifdef WATER_FOG
-const vec3  WATER_FOG_COLOR             = vec3(0.20, 0.83, 0.80);
-const float WATER_FOG_BIOME_MIX         = 0.0;
+const vec3  WATER_FOG_COLOR             = vec3(0.18, 0.78, 0.86);
+const float WATER_FOG_BIOME_MIX         = 0.28;
+const float WATER_FOG_BIOME_SAT         = 0.80; // 群系水色温和色度收敛，维持清透基调
 const float WATER_FOG_SUN_SCALE         = 0.125;
-const float WATER_UW_SUN_SCALE          = 0.10;
+const float WATER_UW_SUN_SCALE          = 0.095;
 const float WATER_FOG_SKY_SCALE         = 0.10;
-const float WATER_UW_SKY_SCALE          = 0.30;
+const float WATER_UW_SKY_SCALE          = 0.28;
+const float WATER_FOG_TORCH_SCALE       = 0.06; // 水体方块光柔和散射（点亮灯火河道与地下湖）
 const float WATER_FOG_BRIGHTNESS        = 1.0 / 24.0;
-const float WATER_MIST_VISIBILITY       = 12.0;
+const float WATER_MIST_VISIBILITY       = 14.0;
 const float WATER_FOG_TRANSMIT          = 0.5;
+// 逆光浪尖前向透光（Water SSS）
+const float WATER_SSS_STRENGTH          = 0.018;
+const float WATER_SSS_DISTORT           = 0.45;
+const float WATER_SSS_POWER             = 4.0;
 // 水下雾满强视距（格）
 #define WATER_UW_VISIBILITY 64.0 // [32.0 48.0 64.0 96.0 128.0]
-const float WATER_UW_TRANSMIT           = 0.28;
-const float WATER_UW_FOG_BRIGHTNESS     = 1.0 / 18.0;
-const float WATER_UW_SURFACE_ABSORPTION = 2.0;
-const float WATER_UW_SURFACE_BRIGHTNESS = 1.35;
+const vec3  WATER_UW_SCATTER_COLOR      = vec3(0.10, 0.62, 0.86); // 清透青蓝水体散射基色
+const vec3  WATER_UW_ABSORPTION         = vec3(0.24, 0.068, 0.038); // 水下比尔-朗伯光吸收系数（每格）
+const float WATER_UW_FOG_BRIGHTNESS     = 1.0 / 26.0;
+const float WATER_UW_DEPTH_GRAD_DOWN    = 0.42; // 朝下看海沟的深邃渐变下限
+const float WATER_UW_DEPTH_GRAD_UP      = 1.38; // 朝上看水面的清亮渐变上限
+const float WATER_UW_PHASE_G            = 0.60; // 水下前向散射 HG 系数
+const float WATER_UW_SUN_PHASE_STRENGTH = 0.75; // 面向太阳方向的水雾光晕增益
+const float WATER_UW_SURFACE_ABSORPTION = 4.5;  // 水下深处表面环境光温和吸收等效深度（格）
+const float WATER_UW_SURFACE_BRIGHTNESS = 1.0;  // 水下表面亮度定标（避免浅滩过曝）
 const float WATER_UW_ENV_LIGHT_SCALE    = 1.0 / 240.0;
-const float WATER_UW_ENV_POWER          = 2.5;
+const float WATER_UW_ENV_POWER          = 2.2;
 const float WATER_UW_ENV_FLOOR          = 0.001;
 const float WATER_DIFFUSE_STRENGTH      = 1.0;
 const float WATER_DIFFUSE_POWER         = 3.0;
+
+// 水下轻量阳光光柱（6 步抖动阴影采样，仅水下启用、陆地零开销）
+#define WATER_UW_GODRAYS
+#ifdef WATER_UW_GODRAYS
+const int   WATER_UW_GODRAYS_STEPS      = 6;
+const float WATER_UW_GODRAYS_MIN_DIST   = 0.8;
+const float WATER_UW_GODRAYS_MAX_DIST   = 28.0;
+const float WATER_UW_GODRAYS_STRENGTH   = 0.00012;
+const float WATER_UW_GODRAYS_EXTINCT    = 0.055;
+const float WATER_UW_GODRAYS_PHASE_G    = 0.56;
+#endif
 #endif
 
 // 水波、视差、折射与反射
@@ -548,41 +597,59 @@ const float WAVE_SPEED               = 1.5;
 const float WAVE_FREQUENCY           = 1.0;
 // 水波幅度
 #define WAVE_HEIGHT 0.2 // [0.1 0.2 0.4 0.6]
-// 低频波浪粗糙度遮罩（默认关闭，可在游戏菜单开启）
-//#define WAVE_ROUGHNESS_MASK
-const float WAVE_FILTER_LOW          = 0.35;
-const float WAVE_FILTER_HIGH         = 0.85;
-const float WAVE_FILTER_NORMAL_SCALE = 0.35;
-const float WAVE_FILTER_NORMAL_MAX   = 0.5;
-const float WATER_SSR_CONFIDENCE_START = 0.65;
-const float WAVE_NORMAL_EPS          = 0.05;
-
-// 掠视角波幅衰减（抑制远水闪烁）
-#define WAVE_GRAZE_FADE
-#ifdef WAVE_GRAZE_FADE
-#define WAVE_GRAZE_STRENGTH 1.0 // [0.25 0.5 0.75 1.0]
-#endif
-const float WATER_DEJIT_MIN_UPNESS   = 0.5; // 陡坡 / 瀑布跳过去抖与视差的水平度阈值
+// 低频波浪粗糙度遮罩（让水面各处在平静与起伏间自然过渡）
+#define WAVE_ROUGHNESS_MASK
+const float WAVE_DISPERSION_SPEED        = 1.18; // 深水重力波色散基准速度（ω ∝ √k）
+const float WAVE_SHARPNESS               = 1.00; // 指数尖峰系数（保留清晰波脊细节，同时维持湖面温润感）
+const float WAVE_DOMAIN_WARP             = 0.52; // 逐级导数域推挤系数（揉弯直线波前，兼顾细节与湖面呼吸感）
+const float WAVE_SLOPE_GAIN              = 1.95; // 解析波谱斜率总定标
+const float WAVE_FILTER_LOW              = 0.10; // 对数域方向频率足迹带限起点（cycles/px）
+const float WAVE_FILTER_HIGH             = 0.45; // 对数域方向频率足迹带限终点（cycles/px，贴近奈奎斯特极限）
+const float WAVE_FOOTPRINT_NDOTV_MIN     = 0.02; // 掠视纵向足迹反余弦下限
+const float WAVE_SHORE_CALM_DEPTH        = 0.60; // 近岸浅滩波幅温和收敛水深（格）
+const float WAVE_SHORE_CALM_MIN          = 0.65; // 近岸波幅保留下限
+const float WATER_FALL_FLOW_SPEED        = 3.20; // 瀑布 / 竖直流面下坠流速（格/秒）
+const float WAVE_REFL_BACK_SLOPE_SCALE   = 0.45; // 反射背坡自遮挡平滑压限系数（相对 NdotV）
+const float WAVE_REFL_PARA_FILTER_LOW    = 0.35; // 反射纵向斜率轻柔化足迹起点（米）
+const float WAVE_REFL_PARA_FILTER_HIGH   = 2.00; // 反射纵向斜率轻柔化足迹终点（米）
+const float WAVE_REFL_PARA_FLOOR         = 0.70; // 远距纵向反射斜率下限（避免与波谱衰减叠加产生过渡断层）
+const float WAVE_REFL_LIFT_MIN           = 0.02; // 反射方向连续软抬升最小半径
+const float WAVE_REFL_LIFT_SCALE         = 0.08;
+const float WATER_DEJIT_MIN_UPNESS       = 0.5;  // 陡坡 / 瀑布跳过去抖与视差的水平度阈值
 
 #define WAVE_PARALLAX
 #ifdef WAVE_PARALLAX
-const float WAVE_PARALLAX_HEIGHT    = 1.0;
-const float WAVE_PARALLAX_MAX_SHIFT = 0.75;
+const float WAVE_PARALLAX_HEIGHT     = 0.65;
+const float WAVE_PARALLAX_MAX_SHIFT  = 0.58;
+const float WAVE_PARALLAX_ANGLE_LOW  = 0.05; // 极小掠角平滑收束视差位移（不影响波面法线）
+const float WAVE_PARALLAX_ANGLE_HIGH = 0.25;
+const float WAVE_PARALLAX_FP_LOW     = 0.15; // 远距足迹平滑收束视差位移（米）
+const float WAVE_PARALLAX_FP_HIGH    = 0.55;
 #endif
 
 // 水面折射位移强度
 #define WATER_REFRACTION_STRENGTH 0.6 // [0.2 0.4 0.6 1.0]
-const float WATER_REFRACTION_MAX       = 0.03;
-const float WATER_BG_SNAPSHOT_HEADROOM = 16.0; // colortex4 背景快照曝光归一化余量
-const float WATER_REFRAT_IOR           = 1.2;
-const float WATER_F0                   = 0.02;
-const float WATER_UW_REFL_DIM          = 0.2;
-const vec3  WATER_UW_REFL_TINT         = vec3(0.75, 0.95, 1.0);
-const float WATER_REFL_SKY_GATE_LOW    = 0.1;
-const float WATER_REFL_SKY_GATE_GAMMA  = 2.2;
+const float WATER_REFRACTION_MAX        = 0.03;
+const float WATER_REFRACTION_DEPTH_FADE = 1.2;  // 浅岸折射平滑衰减水深（格），消除岸边硬切缝
+const float WATER_BG_SNAPSHOT_HEADROOM  = 16.0; // colortex4 背景快照曝光归一化余量
+const float WATER_REFRAT_IOR            = 1.333; // 真实水体折射率（Snell 临界角约 48.6°）
+const float WATER_F0                    = 0.02;
+const float WATER_UW_WAVE_SCALE         = 0.58; // 水下仰望水面波幅柔和系数（保波纹且免碎裂）
+const float WATER_UW_NORMAL_GRAZING     = 0.42; // 水下掠视 Snell 边缘法线柔化下限
+const float WATER_UW_TIR_EDGE_LOW       = 0.84; // Snell 临界角柔化过渡起点（sin²θt）
+const float WATER_UW_TIR_EDGE_HIGH      = 1.04; // Snell 临界角柔化过渡终点（sin²θt）
+const vec3  WATER_UW_SNELL_RIM_TINT     = vec3(0.76, 0.96, 1.00); // Snell 窗口边缘柔和青蓝水膜
+const float WATER_UW_REFL_DOWN_DIM      = 0.55; // 水下 TIR 朝深海方向的温和压暗下限
+const float WATER_REFL_SKY_GATE_LOW     = 0.1;
+const float WATER_REFL_SKY_GATE_GAMMA   = 2.2;
 
 // 2D 屏幕空间反射（SSR）
 const float WATER_SSR_SHORT_EDGE_STEPS       = 40.0;
+const float WATER_SSR_INITIAL_STEP_SCALE     = 0.75; // 渐进步进首步倍率（近距更密、远距渐疏）
+const float WATER_SSR_STEP_GROWTH            = 1.085; // 渐进步进每步步长增长倍率
+const int   WATER_SSR_MAX_STEPS              = 32;   // 渐进步进最大步数上限（4 的倍数，匹配 4-way 预取）
+const float WATER_SSR_MIN_FRESNEL            = 0.032; // 低于此 Fresnel 直接跳过 SSR 走天空回退
+const float WATER_SSR_FRESNEL_FADE           = 0.055; // SSR 置信度平滑淡入上限 Fresnel
 #define WATER_SSR_ADAPTIVE_STRIDE
 const float WATER_SSR_STRIDE_ANGLE_LOW       = 0.45;
 const float WATER_SSR_STRIDE_ANGLE_HIGH      = 0.85;
@@ -591,9 +658,14 @@ const float WATER_SSR_STRIDE_MAX_EXTRA       = 0.25;
 const float WATER_SSR_SHORT_SEGMENT_MIN_STEPS = 3.0;
 const float WATER_SSR_HIT_TOLERANCE          = 0.1;
 const float WATER_SSR_HIT_BIAS               = 1.0;
+const float WATER_SSR_CONFIDENCE_START       = 0.65;
 const float WATER_SSR_DIR_MIN_DOT            = 0.94;
+const float WATER_SSR_EDGE_FADE_X            = 0.06; // 屏幕左右边缘倒影柔化宽度
+const float WATER_SSR_EDGE_FADE_Y            = 0.10; // 屏幕上下边缘倒影柔化宽度
 #define WATER_SSR_DIR_TRUST
-const float WATER_GLINT_EXP                  = 512.0;
+const float WATER_GLINT_EXP                  = 384.0;
+const float WATER_GLINT_EXP_MIN              = 18.0;
+const float WATER_GLINT_ROUGHNESS_SCALE      = 1.04; // 滤除波谱斜率方差转高光粗糙度系数
 // 水面波光亮度
 #define WATER_GLINT_BRIGHTNESS 1.0 // [0.5 1.0 2.0]
 

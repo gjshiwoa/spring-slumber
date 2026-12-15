@@ -37,28 +37,28 @@ vec3 textureNice(sampler2D src, vec2 uv) {
     return texture(src, uv).rgb;
 }
 
-// 4-tap 对角 tent 上采样核（步长取 0.5 源纹素，clampRect 钳回源区域边界）
+// 4-tap 对角盒/tent 滤波核（显式 LOD 0，clampRect 钳回源区域边界）
 vec3 tentFilter4(sampler2D src, vec2 center, vec2 tapStep, vec4 clampRect) {
     vec3 result = vec3(0.0);
-    result += texture(src, clamp(center + tapStep * vec2(-1.0, -1.0), clampRect.xy, clampRect.zw)).rgb;
-    result += texture(src, clamp(center + tapStep * vec2( 1.0, -1.0), clampRect.xy, clampRect.zw)).rgb;
-    result += texture(src, clamp(center + tapStep * vec2(-1.0,  1.0), clampRect.xy, clampRect.zw)).rgb;
-    result += texture(src, clamp(center + tapStep * vec2( 1.0,  1.0), clampRect.xy, clampRect.zw)).rgb;
+    result += textureLod(src, clamp(center + tapStep * vec2(-1.0, -1.0), clampRect.xy, clampRect.zw), 0.0).rgb;
+    result += textureLod(src, clamp(center + tapStep * vec2( 1.0, -1.0), clampRect.xy, clampRect.zw), 0.0).rgb;
+    result += textureLod(src, clamp(center + tapStep * vec2(-1.0,  1.0), clampRect.xy, clampRect.zw), 0.0).rgb;
+    result += textureLod(src, clamp(center + tapStep * vec2( 1.0,  1.0), clampRect.xy, clampRect.zw), 0.0).rgb;
     return result * 0.25;
 }
 
-// 9-tap 3x3 tent 上采样核，权重 (1,2,1; 2,4,2; 1,2,1) / 16
+// 9-tap 3x3 tent 上采样核（显式 LOD 0），权重 (1,2,1; 2,4,2; 1,2,1) / 16
 vec3 tentFilter9(sampler2D src, vec2 center, vec2 tapStep, vec4 clampRect) {
     vec4 d = tapStep.xyxy * vec4(1.0, 1.0, -1.0, 0.0);
-    vec3 result  = texture(src, clamp(center - d.xy, clampRect.xy, clampRect.zw)).rgb;
-    result      += texture(src, clamp(center - d.wy, clampRect.xy, clampRect.zw)).rgb * 2.0;
-    result      += texture(src, clamp(center - d.zy, clampRect.xy, clampRect.zw)).rgb;
-    result      += texture(src, clamp(center + d.zw, clampRect.xy, clampRect.zw)).rgb * 2.0;
-    result      += texture(src, clamp(center,        clampRect.xy, clampRect.zw)).rgb * 4.0;
-    result      += texture(src, clamp(center + d.xw, clampRect.xy, clampRect.zw)).rgb * 2.0;
-    result      += texture(src, clamp(center + d.zy, clampRect.xy, clampRect.zw)).rgb;
-    result      += texture(src, clamp(center + d.wy, clampRect.xy, clampRect.zw)).rgb * 2.0;
-    result      += texture(src, clamp(center + d.xy, clampRect.xy, clampRect.zw)).rgb;
+    vec3 result  = textureLod(src, clamp(center - d.xy, clampRect.xy, clampRect.zw), 0.0).rgb;
+    result      += textureLod(src, clamp(center - d.wy, clampRect.xy, clampRect.zw), 0.0).rgb * 2.0;
+    result      += textureLod(src, clamp(center - d.zy, clampRect.xy, clampRect.zw), 0.0).rgb;
+    result      += textureLod(src, clamp(center + d.zw, clampRect.xy, clampRect.zw), 0.0).rgb * 2.0;
+    result      += textureLod(src, clamp(center,        clampRect.xy, clampRect.zw), 0.0).rgb * 4.0;
+    result      += textureLod(src, clamp(center + d.xw, clampRect.xy, clampRect.zw), 0.0).rgb * 2.0;
+    result      += textureLod(src, clamp(center + d.zy, clampRect.xy, clampRect.zw), 0.0).rgb;
+    result      += textureLod(src, clamp(center + d.wy, clampRect.xy, clampRect.zw), 0.0).rgb * 2.0;
+    result      += textureLod(src, clamp(center + d.xy, clampRect.xy, clampRect.zw), 0.0).rgb;
     return result * (1.0 / 16.0);
 }
 
@@ -80,7 +80,7 @@ vec3 downsample13Tap(sampler2D src, vec2 center, vec2 tapStep, vec4 clampRect) {
     vec3 result = vec3(0.0);
     for (int i = 0; i < 13; i++) {
         vec2 uv = clamp(center + tapStep * downsample13Offsets[i], clampRect.xy, clampRect.zw);
-        result += texture(src, uv).rgb * downsample13Weights[i];
+        result += textureLod(src, uv, 0.0).rgb * downsample13Weights[i];
     }
     return result;
 }
@@ -118,6 +118,35 @@ vec4 catmullRom5(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount) {
     result += textureLod(src, vec2(tc12.x, tc3.y), 0.0) * (w12.x * w3.y);
     weightSum += w12.x * w3.y;
 
+    return result / weightSum;
+}
+
+// 5-tap 锐化 Catmull-Rom 重采样（仅 RGB 通道，供 TAA 压缩域历史硬件双线性采样）
+vec3 catmullRom5Rgb(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount) {
+    vec2 position = uv * texSize;
+    vec2 centerPosition = floor(position - 0.5) + 0.5;
+    vec2 f = position - centerPosition;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    float c = sharpenAmount; // 勿改 const：参数初始化 const 在部分驱动报错
+    vec2 w0 =        -c  * f3 +  2.0 * c         * f2 - c * f;
+    vec2 w1 =  (2.0 - c) * f3 - (3.0 - c)        * f2         + 1.0;
+    vec2 w2 = -(2.0 - c) * f3 + (3.0 -  2.0 * c) * f2 + c * f;
+    vec2 w3 =         c  * f3 -                 c * f2;
+
+    vec2 w12 = w1 + w2;
+    vec2 invSize = 1.0 / texSize;
+    vec2 tc12 = (centerPosition + w2 / w12) * invSize;
+    vec2 tc0  = (centerPosition - 1.0) * invSize;
+    vec2 tc3  = (centerPosition + 2.0) * invSize;
+
+    vec3 result = textureLod(src, vec2(tc12.x, tc0.y),  0.0).rgb * (w12.x * w0.y)
+                + textureLod(src, vec2(tc0.x,  tc12.y), 0.0).rgb * (w0.x  * w12.y)
+                + textureLod(src, vec2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y)
+                + textureLod(src, vec2(tc3.x,  tc12.y), 0.0).rgb * (w3.x  * w12.y)
+                + textureLod(src, vec2(tc12.x, tc3.y),  0.0).rgb * (w12.x * w3.y);
+    float weightSum = w12.x * (w0.y + w3.y) + w12.y;
     return result / weightSum;
 }
 

@@ -1,46 +1,75 @@
-// 水焦散图案生成（shadow pass 片段阶段专用）：3D 值噪声生成焦散网，输出纯色透射强度（调用方乘水色）
-// 依赖：constants.glsl、uniforms.glsl（仅片段阶段）
+// 双尺度 3D 光学水焦散采样（deferred_init 片段阶段专用，复用 colortex3 作为 sampler3D）：
+// 256x256x32 R8 宽频域共动光学光子映射 3D 纹理，宏观大涌层 + 错角错速微观毛细层干涉叠加，
+// 塑造宽光弧与细亮丝分叉的丰富粗细层次；顺风连续 UV 平移保证原生满帧丝滑推进，Z 轴负责低速色散形变。
+// 依赖：constants.glsl、uniforms.glsl（须定义 COLORTEX3_IS_3D，仅片段阶段）
+#ifndef LIB_LIGHTING_CAUSTICS_GLSL
+#define LIB_LIGHTING_CAUSTICS_GLSL
+
 #ifdef STAGE_FRAGMENT
 
-// smoothstep 加权双线性噪声采样（iq Better Filtering, MIT）
-float causticsNoiseTexel(vec2 uv) {
-    vec2 t = uv * float(noiseTextureResolution) + 0.5;
-    vec2 i = floor(t);
-    vec2 f = t - i;
-    f = f * f * (3.0 - 2.0 * f);
-    return textureLod(noisetex, (i + f - 0.5) / float(noiseTextureResolution), 0.0).x;
+// 屏幕分辨率双尺度 3D 光学水焦散：返回能量守恒的 RGB 焦散强度调制乘子（均值约 1，无焦散区平滑回落至 1）
+vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
+                   float waterDepth, float distWorld) {
+    // 浅水渐聚 + 深水衰减 + 远距淡出 + 雨天抑制 + 坡面温和调制
+    float focusIn   = smoothstep(0.0, CAUSTICS_FOCUS_DEPTH, waterDepth);
+    float depthFade = exp(-waterDepth / CAUSTICS_DEPTH_FADE);
+    float distFade  = 1.0 - smoothstep(CAUSTICS_DIST_FADE_START, CAUSTICS_DIST_FADE_END, distWorld);
+    float rainFade  = 1.0 - 0.85 * rainStrength;
+    float slopeFade = mix(0.45, 1.0, clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0));
+    float weight = focusIn * depthFade * distFade * rainFade * slopeFade;
+    if (weight <= 1e-3) return vec3(1.0);
+
+    // 沿 Snell 折射后的水下太阳方向将海底位置投射到水平波面
+    vec2 refractHoriz = lightDirWorld.xz / WATER_REFRAT_IOR;
+    float refractY = sqrt(max(1.0 - dot(refractHoriz, refractHoriz), 0.16));
+    vec2 refractSlope = refractHoriz / refractY;
+    float worldY = relativeWorldPos.y + cameraPosition.y;
+    vec2 projBase = relativeWorldPos.xz - worldY * refractSlope;
+
+    // 宏观大涌层（7.4 格平铺，约 1.15 格/秒连续顺风平移，大坐标先取小数保精度）
+    vec2 driftMacro = CAUSTICS_WIND_DIR * (frameTimeCounter * CAUSTICS_DRIFT_SPEED);
+    vec2 uvMacro = fract(cameraPosition.xz / CAUSTICS_TILE_SIZE - driftMacro)
+                 + projBase / CAUSTICS_TILE_SIZE;
+
+    // 微观毛细层（3.5 格平铺，+15° 错角、约 0.88 格/秒略慢顺风推进，与大涌自然干涉出粗细变化与分叉）
+    vec2 camRot = CAUSTICS_FINE_ROT * cameraPosition.xz;
+    vec2 projRot = CAUSTICS_FINE_ROT * projBase;
+    vec2 driftFine = (CAUSTICS_FINE_ROT * CAUSTICS_WIND_DIR) * (frameTimeCounter * CAUSTICS_FINE_DRIFT_SPEED);
+    vec2 uvFine = fract(camRot / CAUSTICS_FINE_TILE_SIZE - driftFine + vec2(0.37, 0.61))
+                + projRot / CAUSTICS_FINE_TILE_SIZE;
+
+    // 硬件三线性 Z 轴共动色散演化（双层错开 0.41 周期彻底去相关）
+    float zMacro = fract(frameTimeCounter * CAUSTICS_ANIM_SPEED);
+    float zFine  = fract(zMacro + 0.41);
+
+    // 宏观层沿日光水平方向施加微弱 RGB 色散偏移
+    float sunHorizLen = length(lightDirWorld.xz);
+    vec2 sunHorizDir = sunHorizLen > 1e-4 ? (lightDirWorld.xz / sunHorizLen) : vec2(0.7071, 0.7071);
+    float dispScale = CAUSTICS_DISPERSION * focusIn * depthFade * distFade;
+    vec2 dispUv = sunHorizDir * dispScale;
+
+    float sR = textureLod(colortex3, vec3(uvMacro + dispUv, zMacro), 0.0).r;
+    float sG = textureLod(colortex3, vec3(uvMacro,          zMacro), 0.0).r;
+    float sB = textureLod(colortex3, vec3(uvMacro - dispUv, zMacro), 0.0).r;
+    float sFine = textureLod(colortex3, vec3(uvFine, zFine), 0.0).r;
+
+    // 解码 R8 sqrt 压缩曲线；远距平滑收敛细纹防闪烁，仅保留宏观大涌光弧
+    vec3 macroI = vec3(sR, sG, sB);
+    macroI = macroI * macroI * CAUSTICS_TEX_MAX;
+    float fineRaw = sFine * sFine * CAUSTICS_TEX_MAX;
+    float fineMix = 1.0 - smoothstep(14.0, 44.0, distWorld);
+    float fineI = mix(1.0, fineRaw, fineMix);
+
+    // 双尺度光学干涉合成：宽亮弧与细亮丝自然交错、宽窄暗池层次分明
+    vec3 combined = macroI * (0.42 + 0.62 * fineI) + vec3(0.16 * fineI);
+
+    // 全程 C^∞ 连续平滑对比曲线（无分段折点硬边）
+    float contrastExp = 0.85 + WATER_CAUSTICS_BOOST * 0.30;
+    vec3 shaped = pow(combined + vec3(0.08), vec3(contrastExp)) / pow(1.08, contrastExp);
+    vec3 causticPattern = (shaped + vec3(0.12)) / (1.12 + shaped * 0.15);
+    return mix(vec3(1.0), causticPattern, weight);
 }
 
-// 从 2D noisetex 构造双通道 3D 值噪声（z 轴以 17 texel 偏移切层并线性插值）
-vec2 causticsNoise3D(vec3 p) {
-    vec3 shifted = p + vec3(0.5);
-    vec3 voxel = floor(shifted);
-    vec3 f = shifted - voxel;
-    vec2 uvLower = voxel.xy + voxel.z * vec2(17.0) + f.xy;
-    vec2 uvUpper = uvLower + vec2(17.0);
-    vec2 uvLowerB = uvLower + vec2(97.0, 57.0);
-    vec2 uvUpperB = uvLowerB + vec2(17.0);
-    float loA = causticsNoiseTexel((uvLower  + vec2(0.5)) / float(noiseTextureResolution));
-    float hiA = causticsNoiseTexel((uvUpper  + vec2(0.5)) / float(noiseTextureResolution));
-    float loB = causticsNoiseTexel((uvLowerB + vec2(0.5)) / float(noiseTextureResolution));
-    float hiB = causticsNoiseTexel((uvUpperB + vec2(0.5)) / float(noiseTextureResolution));
-    return vec2(mix(loA, hiA, f.z), mix(loB, hiB, f.z));
-}
-
-// 按绝对世界坐标与时间演化计算焦散透射强度 [CAUSTICS_BASE, 1]，雨天抹平
-float waterCaustics(vec3 worldPos) {
-    vec2 p = worldPos.xz - worldPos.y * CAUSTICS_TILT;
-    p *= CAUSTICS_SCALE;
-    p = CAUSTICS_ROT * p;
-    p.y *= CAUSTICS_SQUASH;
-    p -= CAUSTICS_DRIFT * frameTimeCounter;
-
-    vec2 n = causticsNoise3D(vec3(p * float(noiseTextureResolution), frameTimeCounter * CAUSTICS_EVOLVE));
-    float web = (1.0 - n.y) * mix(n.x, 1.0, CAUSTICS_MOD);
-    web = pow(web, CAUSTICS_POWER);
-    web *= 1.0 - 0.9 * rainStrength;
-
-    return CAUSTICS_BASE + (1.0 - CAUSTICS_BASE) * web;
-}
+#endif
 
 #endif

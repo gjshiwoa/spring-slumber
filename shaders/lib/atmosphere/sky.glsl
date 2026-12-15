@@ -103,6 +103,51 @@ vec3 getSkyColorWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 h
     return color;
 }
 
+// 主天空 + 地平线边界雾复用采样：仅查一次 gaux4 尺寸并复用日/月方位角参数，免除边界雾二次求值
+vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon,
+                           bool lutValid, bool needHorizon, out vec3 outHorizonColor) {
+    vec2 invAux4 = 1.0 / vec2(textureSize(gaux4, 0));
+    vec2 lutOrigin = vec2(float(SKYVIEW_LUT_ORIGIN_X), 0.0) * invAux4;
+    vec2 lutHalfSize = vec2(float(SKYVIEW_LUT_W), float(SKYVIEW_LUT_H)) * invAux4;
+    vec4 moonRect = vec4(lutOrigin, lutHalfSize);
+    vec4 sunRect  = vec4(lutOrigin + vec2(0.0, lutHalfSize.y), lutHalfSize);
+
+    bool hasSun  = sunDirWorld.y  > SKY_LIGHT_MIN_HEIGHT;
+    bool hasMoon = moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT;
+    float sunAzim  = (lutValid && hasSun)  ? skyViewLutAzimuthParam(dirWorld, sunDirWorld)  : 0.0;
+    float moonAzim = (lutValid && hasMoon) ? skyViewLutAzimuthParam(dirWorld, moonDirWorld) : 0.0;
+
+    float zenithParam = skyViewLutZenithParam(dirWorld, horizon);
+    vec3 color = vec3(0.0);
+    if (lutValid) {
+        if (hasSun)  color += sampleSkyViewLutHalf(sunRect,  vec2(sunAzim,  zenithParam));
+        if (hasMoon) color += sampleSkyViewLutHalf(moonRect, vec2(moonAzim, zenithParam));
+    } else {
+        color = fallbackSkyColor(dirWorld, sunDirWorld);
+    }
+
+    float airglowScale = 0.0;
+    if (sunDirWorld.y < SKY_AIRGLOW_SUN_MAX) {
+        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirWorld.y);
+        airglowScale = nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength);
+        float elev = clamp(dirWorld.y, 0.0, 1.0);
+        color += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev)) * airglowScale;
+    }
+
+    outHorizonColor = vec3(0.0);
+    if (needHorizon) {
+        float fogZenith = dirWorld.y >= -horizon.x ? 0.5 : zenithParam;
+        if (lutValid) {
+            if (hasSun)  outHorizonColor += sampleSkyViewLutHalf(sunRect,  vec2(sunAzim,  fogZenith));
+            if (hasMoon) outHorizonColor += sampleSkyViewLutHalf(moonRect, vec2(moonAzim, fogZenith));
+        } else {
+            outHorizonColor = fallbackSkyColor(vec3(dirWorld.x, min(dirWorld.y, -horizon.x), dirWorld.z), sunDirWorld);
+        }
+        if (airglowScale > 0.0) outHorizonColor += SKY_AIRGLOW_HORIZON * airglowScale;
+    }
+    return color;
+}
+
 // 视图系方向天空采样包装
 vec3 getSkyColor(vec3 dirView, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     return getSkyColorWorld(normalize(viewToWorldDirection(dirView)),

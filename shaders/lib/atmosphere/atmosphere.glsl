@@ -215,43 +215,104 @@ vec3 atmosphericRadianceSingle(vec3 origin, vec3 direction, vec3 phaseDirection,
                        + mieView * miePhase(mu) * scatterMie);
 }
 
-// 多次散射各向同性环境场：按光源锚定等立体角环带求积并计入地表漫反射反弹
+// 多次散射各向同性环境场：按天顶环外提光学质量并利用日-天顶平面对称性在 [0, pi] 求积
 vec3 skyAmbientField(float observerRadius, vec3 lightWorld,
                      vec3 lightOpticalDepth, vec3 irradiance) {
-    vec3 axisU = normalize(cross(abs(lightWorld.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0),
-                                 lightWorld));
-    vec3 axisV = cross(lightWorld, axisU);
-    vec3 origin = vec3(0.0, observerRadius, 0.0);
+    float zS = clamp(lightWorld.y, -1.0, 1.0);
+    float sinZSSq = max(1.0 - zS * zS, 0.0);
+    float sinZS = sqrt(sinZSSq);
+    float horizonCos = observerRadius > EARTH_RADIUS
+        ? -sqrt(max((observerRadius - EARTH_RADIUS) * (observerRadius + EARTH_RADIUS), 0.0)) / observerRadius
+        : 0.0;
+    float skySpan = 1.0 - horizonCos;
+    float gndSpan = horizonCos + 1.0;
 
     vec3 fieldSum   = vec3(0.0);
     vec3 captureSum = vec3(0.0);
-    for (int band = 0; band < SKY_MS_QUAD_BANDS; band++) {
-        float cosTheta = 1.0 - (float(band) + 0.5) * (2.0 / float(SKY_MS_QUAD_BANDS));
-        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-        for (int j = 0; j < SKY_MS_QUAD_AZIMUTHS; j++) {
-            float phi = (float(j) + 0.5) * (TAU / float(SKY_MS_QUAD_AZIMUTHS))
-                      + float(band) * GOLDEN_ANGLE;
-            vec3 dir = lightWorld * cosTheta
-                     + (axisU * cos(phi) + axisV * sin(phi)) * sinTheta;
-            float t = planetHitDistance(observerRadius, dir.y);
-            vec3 capture;
-            vec3 captureTrans;
-            fieldSum += atmosphericRadianceSingle(origin, dir, dir, lightWorld, lightOpticalDepth,
-                                                  t, irradiance, capture, captureTrans);
-            // 命中地表时补入地表漫反射反弹
-            if (t < 1e29) {
-                float zSp = (lightWorld.y * observerRadius + dot(lightWorld, dir) * t) / EARTH_RADIUS;
-                if (zSp > 0.0) {
-                    vec3 groundSun = irradiance * exp(-opticalDepthToSpace(EARTH_RADIUS, zSp));
-                    fieldSum += (SKY_GROUND_ALBEDO / PI) * groundSun * zSp * captureTrans;
-                }
-            }
-            captureSum += capture;
+
+    // 天空半球：z = horizonCos + skySpan * u^2 向地平线加密，每环仅算一次 airMass / 透射率
+    float invSkyBands = 1.0 / float(SKY_MS_SKY_BANDS);
+    float invMieAzim  = 1.0 / float(SKY_MS_MIE_AZIMUTHS);
+    for (int band = 0; band < SKY_MS_SKY_BANDS; band++) {
+        float u = (float(band) + 0.5) * invSkyBands;
+        float z = horizonCos + skySpan * (u * u);
+        float wSky = 0.5 * skySpan * (2.0 * u * invSkyBands);
+        float sinZSq = max(1.0 - z * z, 0.0);
+        float sinZ = sqrt(sinZSq);
+
+        vec3 rayleighView = RAYLEIGH_SCATTERING_COEFFICIENTS * airMass(observerRadius, z, SKY_NO_HIT, RAYLEIGH_SCALE_HEIGHT);
+        vec3 mieView      = MIE_SCATTERING_COEFFICIENTS      * airMass(observerRadius, z, SKY_NO_HIT, MIE_SCALE_HEIGHT);
+        vec3 ozoneView    = OZONE_EXTINCTION_COEFFICIENTS    * ozoneAirMass(observerRadius, z, SKY_NO_HIT);
+        vec3 tauV = rayleighView + mieView * 1.11 + ozoneView;
+
+        vec3 tauSRay = z > 0.0
+            ? opticalDepthToSpace(observerRadius + SKY_RAYLEIGH_ALT_CORRECTION * z, zS)
+            : lightOpticalDepth;
+        vec3 scatterRay = vec3(
+            energyIntegralRatio(tauSRay.r, tauV.r),
+            energyIntegralRatio(tauSRay.g, tauV.g),
+            energyIntegralRatio(tauSRay.b, tauV.b)
+        );
+        vec3 scatterMie = vec3(
+            energyIntegralRatio(lightOpticalDepth.r, tauV.r),
+            energyIntegralRatio(lightOpticalDepth.g, tauV.g),
+            energyIntegralRatio(lightOpticalDepth.b, tauV.b)
+        );
+
+        // Rayleigh 相函数沿完整方位环的闭式均值；Mie 相函数按对称半环求均值
+        float avgRayPhase = (3.0 / (16.0 * PI)) * (1.0 + z * z * zS * zS + 0.5 * sinZSq * sinZSSq);
+        float avgMiePhase = 0.0;
+        for (int j = 0; j < SKY_MS_MIE_AZIMUTHS; j++) {
+            float cosPhi = cos((float(j) + 0.5) * (PI * invMieAzim));
+            avgMiePhase += miePhase(z * zS + sinZ * sinZS * cosPhi);
         }
+        avgMiePhase *= invMieAzim;
+
+        vec3 bandRadiance = irradiance * (rayleighView * (avgRayPhase * scatterRay)
+                                        + mieView * (avgMiePhase * scatterMie));
+        fieldSum   += bandRadiance * wSky;
+        captureSum += ambientCapture(rayleighView, mieView, tauV) * wSky;
     }
-    float weight = 1.0 / float(SKY_MS_QUAD_BANDS * SKY_MS_QUAD_AZIMUTHS);
-    vec3 rho = clamp(captureSum * weight, vec3(0.0), vec3(SKY_MS_CAPTURE_MAX));
-    return fieldSum * weight / (vec3(1.0) - rho);
+
+    // 地面半球：外提视线路径 airMass 与透射率，仅对地表落点太阳消光与漫反射反弹按半环采样
+    float wGnd = 0.5 * gndSpan / float(SKY_MS_GND_BANDS);
+    float invGndAzim = 1.0 / float(SKY_MS_GND_AZIMUTHS);
+    for (int band = 0; band < SKY_MS_GND_BANDS; band++) {
+        float z = -1.0 + (float(band) + 0.5) * (gndSpan / float(SKY_MS_GND_BANDS));
+        float sinZ = sqrt(max(1.0 - z * z, 0.0));
+        float t = planetHitDistance(observerRadius, z);
+
+        vec3 rayleighView = RAYLEIGH_SCATTERING_COEFFICIENTS * airMass(observerRadius, z, t, RAYLEIGH_SCALE_HEIGHT);
+        vec3 mieView      = MIE_SCATTERING_COEFFICIENTS      * airMass(observerRadius, z, t, MIE_SCALE_HEIGHT);
+        vec3 ozoneView    = OZONE_EXTINCTION_COEFFICIENTS    * ozoneAirMass(observerRadius, z, t);
+        vec3 tauV = rayleighView + mieView * 1.11 + ozoneView;
+        vec3 viewTrans = exp(-tauV);
+
+        captureSum += ambientCapture(rayleighView, mieView, tauV) * wGnd;
+
+        vec3 gndSum = vec3(0.0);
+        for (int j = 0; j < SKY_MS_GND_AZIMUTHS; j++) {
+            float cosPhi = cos((float(j) + 0.5) * (PI * invGndAzim));
+            float mu = z * zS + sinZ * sinZS * cosPhi;
+            float zSp = (zS * observerRadius + mu * t) / EARTH_RADIUS;
+            vec3 tauSp = opticalDepthToSpace(EARTH_RADIUS, zSp);
+            vec3 endTau = tauSp + tauV;
+            vec3 scatter = vec3(
+                energyIntegralRatio(lightOpticalDepth.r, endTau.r),
+                energyIntegralRatio(lightOpticalDepth.g, endTau.g),
+                energyIntegralRatio(lightOpticalDepth.b, endTau.b)
+            );
+            gndSum += irradiance * (rayleighView * rayleighPhase(mu) + mieView * miePhase(mu)) * scatter;
+            if (zSp > 0.0) {
+                vec3 groundSun = irradiance * exp(-tauSp);
+                gndSum += (SKY_GROUND_ALBEDO / PI) * groundSun * zSp * viewTrans;
+            }
+        }
+        fieldSum += gndSum * (wGnd * invGndAzim);
+    }
+
+    vec3 rho = clamp(captureSum, vec3(0.0), vec3(SKY_MS_CAPTURE_MAX));
+    return fieldSum / (vec3(1.0) - rho);
 }
 
 // 日出晴空渐变权重（处理 sunAngle 跨过 1 -> 0 的周期回绕）

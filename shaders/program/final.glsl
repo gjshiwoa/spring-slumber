@@ -21,7 +21,7 @@
 
 // 通用全屏 vsh 传入的帧数据
 in vec2 vTexCoord;
-in float vExposure;
+flat in float vExposure;
 
 layout(location = 0) out vec4 outColor;
 
@@ -38,30 +38,43 @@ void main() {
 #endif
     // 线性域采样 bloom（5-tap 锐化共享，水下按倍率增强）
     float bloomStrength = BLOOM_STRENGTH * (isEyeInWater == 1 ? BLOOM_UW_STRENGTH_MULT : 1.0);
-    vec3 bloom = getBloom(vTexCoord) * bloomStrength;
+    vec3 bloomExp = getBloom(vTexCoord) * (bloomStrength * vExposure);
 
-    // 中心像素线性直通值（无 RCAS 或天空像素共用）
+    // 中心像素线性直通值（无 RCAS 或天空像素共用）；alpha 为 TAA 写入的非天空标记
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    vec3 color = (texelFetch(colortex6, pixel, 0).rgb + bloom) * vExposure;
+    vec4 centerSample = texelFetch(colortex6, pixel, 0);
+    vec3 color = centerSample.rgb * vExposure + bloomExp;
 
 #if defined(RCAS) && !defined(SR_UPSCALE)
-    // 以 colortex3.a 深度跳过天空像素；Reinhard 代理域统计 lobe 增益，线性域组合输出
-    if (texelFetch(colortex3, pixel, 0).a < TAA_DEPTH_SENTINEL * 0.999) {
-        ivec2 sizeMax = textureSize(colortex6, 0) - ivec2(1);
-        const ivec2 rcasNeighborOffsets[4] = ivec2[4](
-            ivec2( 0, -1), ivec2(-1,  0), ivec2( 1, 0), ivec2( 0,  1));
-        vec3 neighborLinear[4];
-        vec3 neighborPerceptual[4];
-        for (int i = 0; i < 4; i++) {
-            vec3 tap = texelFetch(colortex6, clamp(pixel + rcasNeighborOffsets[i], ivec2(0), sizeMax), 0).rgb;
-            tap = (tap + bloom) * vExposure;
-            neighborLinear[i] = tap;
-            neighborPerceptual[i] = tap / (tap + RCAS_SURROGATE_K);
-        }
-        vec3 centerPerceptual = color / (color + RCAS_SURROGATE_K);
+    // 以 colortex6.a 跳过天空像素（免读 colortex3）；在最大分量 Reinhard 代理域统一统计并组合 RCAS，
+    // 严格落入 [0,1) 且可精确解析求逆，同时将代理除法由 18 次降至 6 次并保持色相
+    if (centerSample.a > 0.5) {
+        ivec2 sizeMax = ivec2(viewWidth, viewHeight) - ivec2(1);
+        int xL = max(pixel.x - 1, 0);
+        int xR = min(pixel.x + 1, sizeMax.x);
+        int yD = max(pixel.y - 1, 0);
+        int yU = min(pixel.y + 1, sizeMax.y);
 
-        float lobe = rcasLobe(neighborPerceptual[0], neighborPerceptual[1], centerPerceptual, neighborPerceptual[2], neighborPerceptual[3], RCAS_SHARPNESS);
-        color = (lobe * (neighborLinear[0] + neighborLinear[1] + neighborLinear[2] + neighborLinear[3]) + color) / (4.0 * lobe + 1.0);
+        vec3 t0 = max(texelFetch(colortex6, ivec2(pixel.x, yD), 0).rgb * vExposure + bloomExp, vec3(0.0));
+        vec3 t1 = max(texelFetch(colortex6, ivec2(xL, pixel.y), 0).rgb * vExposure + bloomExp, vec3(0.0));
+        vec3 t2 = max(texelFetch(colortex6, ivec2(xR, pixel.y), 0).rgb * vExposure + bloomExp, vec3(0.0));
+        vec3 t3 = max(texelFetch(colortex6, ivec2(pixel.x, yU), 0).rgb * vExposure + bloomExp, vec3(0.0));
+
+        vec3 n0 = t0 * (1.0 / (max(t0.r, max(t0.g, t0.b)) + RCAS_SURROGATE_K));
+        vec3 n1 = t1 * (1.0 / (max(t1.r, max(t1.g, t1.b)) + RCAS_SURROGATE_K));
+        vec3 n2 = t2 * (1.0 / (max(t2.r, max(t2.g, t2.b)) + RCAS_SURROGATE_K));
+        vec3 n3 = t3 * (1.0 / (max(t3.r, max(t3.g, t3.b)) + RCAS_SURROGATE_K));
+
+        vec3 safeColor = max(color, vec3(0.0));
+        vec3 centerPerceptual = safeColor * (1.0 / (max(safeColor.r, max(safeColor.g, safeColor.b)) + RCAS_SURROGATE_K));
+
+        float lobe = rcasLobe(n0, n1, centerPerceptual, n2, n3, RCAS_SHARPNESS);
+        if (lobe < 0.0) {
+            vec3 sharpened = (lobe * (n0 + n1 + n2 + n3) + centerPerceptual) / (4.0 * lobe + 1.0);
+            sharpened = clamp(sharpened, vec3(0.0), vec3(1.0 - 1e-5));
+            float peak = max(sharpened.r, max(sharpened.g, sharpened.b));
+            color = sharpened * (RCAS_SURROGATE_K / max(1.0 - peak, 1e-5));
+        }
     }
 #endif
 
@@ -70,8 +83,12 @@ void main() {
     color = mix(vec3(COLOR_CONTRAST_PIVOT), color, COLOR_CONTRAST);
     color = mix(vec3(rgbToLuma(color)), color, COLOR_SATURATION);
 
-    // Tonemap + sRGB 转换，施加 1-LSB 三角分布抖动以消除 8-bit 量化色带
+    // Tonemap + sRGB 转换（AgX 直出 sRGB 域免 pow 往返），施加 1-LSB 三角分布抖动以消除 8-bit 量化色带
+#if TONEMAP == 0
+    vec3 srgb = agxSrgb(color);
+#else
     vec3 srgb = linearToSrgb(applyTonemap(color));
+#endif
     srgb = clamp(srgb + triangularDither(gl_FragCoord.xy) / 255.0, 0.0, 1.0);
     outColor = vec4(srgb, 1.0);
 }

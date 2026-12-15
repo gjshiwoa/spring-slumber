@@ -11,30 +11,34 @@
 vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 directTransmittance,
                   float sssStrength, vec4 specularMap) {
     vec3 normalWorld = viewToWorldDirection(normalView);
+    vec2 lmPow4 = lm * lm;
+    lmPow4 *= lmPow4;
 
 #ifndef DIM_NO_DIRECT_LIGHT
     vec3 lightDirWorld = vLightDirection;
 
-    // 植被 SSS wrap 漫反射余弦；sssStrength = 0 时退化为 max(ndl, 0)
+    // 植被 SSS wrap 漫反射余弦（水下适当收敛以防海草/海带在阴影中泛荧光绿）；sssStrength = 0 时退化为 max(ndl, 0)
     float ndl = dot(normalWorld, lightDirWorld);
-    float sssWrap = SSS_WRAP_MAX * sssStrength;
+    float sssWrap = SSS_WRAP_MAX * sssStrength * (isEyeInWater == 1 ? 0.45 : 1.0);
     float ndlWrapped = clamp((ndl + sssWrap) / (1.0 + sssWrap), 0.0, 1.0);
 
-    // 直射天光门（pow4 整形，防止阴影超距后洞穴/深室内漏直射）
-    float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);
-    skyGate *= skyGate;
-    skyGate *= skyGate;
+    // 直射天光门（水下浅中水保通透、深水随天光平滑衰减，陆地保留洞穴低天光反漏光门控）
+    float skyGate = directSkylightGate(lm.y);
 
     // 仅直射有贡献时重建世界位置、采样阴影并计算高光
     vec3 directTerm = vec3(0.0);
     vec3 directSpecular = vec3(0.0);
-    if (skyGate > 0.0 && ndlWrapped > 0.0) {
-        vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
-#ifndef DIM_NO_SHADOW
+    if (skyGate > DIRECT_SKYLIGHT_GATE_EPS && ndlWrapped > 0.0) {
         float distWorld = length(viewPos);
-
-        vec3 shadowVis = sampleShadowVisibility(relativeWorldPos, normalWorld, ndl, distWorld,
-                                               sssStrength, lm.y);
+#ifndef DIM_NO_SHADOW
+        float dither = temporalBayer64(gl_FragCoord.xy);
+        vec3 shadowVis = vec3(1.0);
+        if (distWorld <= shadowDistance) {
+            vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
+            float waterSkyAtten = isEyeInWater == 1 ? 1.0 : underwaterDirectSkyAtten(lm.y);
+            shadowVis = sampleShadowVisibility(relativeWorldPos, normalWorld, lightDirWorld,
+                                               ndl, distWorld, sssStrength, dither, waterSkyAtten);
+        }
 
 #ifdef SHADOW_SCREEN_SPACE
         // 近景只对向光非 SSS 追踪保薄叶透光，远景接管区含 SSS 并向 0.9D 平滑渐入
@@ -42,7 +46,8 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
         bool traceable = nearRange ? (ndl > 0.0 && sssStrength <= 0.0)
                                    : (ndl > 0.0 || sssStrength > 0.0);
         if (traceable && max(max(shadowVis.x, shadowVis.y), shadowVis.z) > SHADOW_SS_GATE) {
-            float ssVis = screenSpaceShadowVisibility(viewPos, normalView, distWorld);
+            float ssVis = screenSpaceShadowVisibility(viewPos, normalView, distWorld,
+                                                      vLightDirView, vJitter, fract(dither + 0.5));
             float sssFade = sssStrength > 0.0
                 ? remapSaturate(distWorld, SHADOW_SS_NEAR_BOUNDARY * shadowDistance,
                                 SHADOW_SS_HANDOVER * shadowDistance, 0.0, 1.0)
@@ -54,36 +59,39 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
         vec3 shadowVis = vec3(1.0);
 #endif
 
-        directTerm = vDirectIrradiance * directTransmittance * skyGate * (ndlWrapped * shadowVis);
+        vec3 directLight = vDirectIrradiance * directTransmittance * skyGate;
+        directTerm = directLight * (ndlWrapped * shadowVis);
 
 #ifdef DIRECT_SPECULAR
-        // 直射 GGX 高光（加性叠在漫反射上；观察系原点为实际眼点，先求视线方向再旋转到世界系）
-        vec3 viewDirWorld = viewToWorldDirection(-normalize(viewPos));
-        float ndv = dot(normalWorld, viewDirWorld);
-        if (ndl > 0.0 && ndv > 0.0) {
-            float specAlpha = clamp((1.0 - specularMap.r) * (1.0 - specularMap.r), SPECULAR_ALPHA_MIN, 1.0);
-            vec3 f0 = mix(vec3(0.04), albedo, clamp(specularMap.g, 0.0, 1.0));
+        // 直射 GGX 高光：全影像素直接跳过，并复用 distWorld 避免二次 normalize(viewPos)
+        if (ndl > 0.0 && max(max(shadowVis.r, shadowVis.g), shadowVis.b) > 1e-4) {
+            vec3 viewDirWorld = viewToWorldDirection(viewPos * (-1.0 / max(distWorld, 1e-5)));
+            float ndv = dot(normalWorld, viewDirWorld);
+            if (ndv > 0.0) {
+                float specAlpha = clamp((1.0 - specularMap.r) * (1.0 - specularMap.r), SPECULAR_ALPHA_MIN, 1.0);
+                vec3 f0 = mix(vec3(0.04), albedo, clamp(specularMap.g, 0.0, 1.0));
 
-            vec3 halfDir = normalize(viewDirWorld + lightDirWorld);
-            float ndh = clamp(dot(normalWorld, halfDir), 0.0, 1.0);
-            vec3 nCrossH = cross(normalWorld, halfDir);
-            float alpha2 = specAlpha * specAlpha;
-            float dDenom = dot(nCrossH, nCrossH) + alpha2 * ndh * ndh;
-            float dGgx = alpha2 / (PI * dDenom * dDenom);
+                vec3 halfDir = normalize(viewDirWorld + lightDirWorld);
+                float ndh = clamp(dot(normalWorld, halfDir), 0.0, 1.0);
+                vec3 nCrossH = cross(normalWorld, halfDir);
+                float alpha2 = specAlpha * specAlpha;
+                float dDenom = dot(nCrossH, nCrossH) + alpha2 * ndh * ndh;
+                float dGgx = alpha2 / (PI * dDenom * dDenom);
 
-            float viewMask = ndl * sqrt(ndv * ndv * (1.0 - alpha2) + alpha2);
-            float lightMask = ndv * sqrt(ndl * ndl * (1.0 - alpha2) + alpha2);
-            float visibility = 0.5 / max(viewMask + lightMask, 1e-10);
+                float viewMask = ndl * sqrt(ndv * ndv * (1.0 - alpha2) + alpha2);
+                float lightMask = ndv * sqrt(ndl * ndl * (1.0 - alpha2) + alpha2);
+                float visibility = 0.5 / max(viewMask + lightMask, 1e-10);
 
-            float vdh = clamp(dot(viewDirWorld, halfDir), 0.0, 1.0);
-            float grazing = 1.0 - vdh;
-            grazing *= grazing;
-            grazing *= grazing;
-            grazing *= 1.0 - vdh;
-            vec3 fresnel = f0 + (vec3(1.0) - f0) * grazing;
+                float vdh = clamp(dot(viewDirWorld, halfDir), 0.0, 1.0);
+                float grazing = 1.0 - vdh;
+                grazing *= grazing;
+                grazing *= grazing;
+                grazing *= 1.0 - vdh;
+                vec3 fresnel = f0 + (vec3(1.0) - f0) * grazing;
 
-            directSpecular = vDirectIrradiance * directTransmittance * skyGate * (ndl * shadowVis)
-                           * fresnel * (dGgx * visibility) * DIRECT_SPECULAR_STRENGTH;
+                directSpecular = directLight * (ndl * shadowVis)
+                               * fresnel * (dGgx * visibility) * DIRECT_SPECULAR_STRENGTH;
+            }
         }
 #endif
     }
@@ -92,15 +100,8 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
     vec3 directSpecular = vec3(0.0);
 #endif
 
-    vec2 lmPow4 = lm * lm;
-    lmPow4 *= lmPow4;
-
-    // 方向性冷暖天空环境光：侧面按水平太阳朝向在冷暖间过渡，顶面收敛到半球均值，底面温和压暗
-    vec2 sunHoriz = vSunDirection.xz;
-    float sunHorizLen = length(sunHoriz);
-    float sunFacing = sunHorizLen > 1e-4
-        ? dot(normalWorld.xz, sunHoriz / sunHorizLen) * 0.5 + 0.5
-        : 0.5;
+    // 方向性冷暖天空环境光：复用顶点预归一的水平太阳朝向（vSunHorizDir 为 0 时自动退化为 0.5）
+    float sunFacing = dot(normalWorld.xz, vSunHorizDir) * 0.5 + 0.5;
     vec3 sideAmbient = mix(vSkyAmbientAnti, vSkyAmbientSun, sunFacing);
     float upMix = clamp(normalWorld.y, 0.0, 1.0);
     float downScale = 0.6 + 0.4 * clamp(normalWorld.y + 1.0, 0.0, 1.0);

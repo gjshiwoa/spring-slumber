@@ -90,13 +90,28 @@ vec3 observerHorizonGeometry() {
     return vec3(cosBeta, beta, PI - beta);
 }
 
-// 水下物体按天光级（remapLightmap 后 lm.y）施加彩色吸收与独立亮度补偿
+// 水下直射天光衰减：浅中水保持通透，深水低天光区平滑归零以消除硬分界
+float underwaterDirectSkyAtten(float lmSky) {
+    float t = smoothstep(DIRECT_SKYLIGHT_UW_LOW, DIRECT_SKYLIGHT_UW_HIGH, lmSky);
+    return t * t;
+}
+
+// 直射天光门：水下随天光平滑衰减，陆地保留洞穴/深室内窄窗反漏光门控
+float directSkylightGate(float lmSky) {
+    if (isEyeInWater == 1) return underwaterDirectSkyAtten(lmSky);
+    float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lmSky);
+    skyGate *= skyGate;
+    skyGate *= skyGate;
+    return skyGate;
+}
+
+// 水下物体按天光级（remapLightmap 后 lm.y）施加温和比尔-朗伯深水过滤
 vec3 underwaterSurfaceColorScale(float lmSky) {
 #ifdef WATER_FOG
     if (isEyeInWater == 1) {
         float skyLight = clamp(lmSky, 0.0, 1.0);
         float absorption = (1.0 - skyLight * skyLight) * WATER_UW_SURFACE_ABSORPTION;
-        return exp(-(vec3(1.0) - WATER_FOG_COLOR) * absorption) * WATER_UW_SURFACE_BRIGHTNESS;
+        return exp(-WATER_UW_ABSORPTION * absorption) * WATER_UW_SURFACE_BRIGHTNESS;
     }
 #endif
     return vec3(1.0);
@@ -115,14 +130,12 @@ vec3 forwardLightmapShade(vec3 albedoLinear, vec2 lm, vec3 skyAmbient) {
 
 #ifdef STAGE_FRAGMENT
 
-// shadowtex1 单 tap 硬阴影可见性（供水面与前向实体共用，出屏返回 1）
+// shadowtex1 单 tap 硬件 PCF 阴影可见性（供水面与前向实体共用，出屏返回 1）
 float shadowTex1HardVisibility(vec3 shadowOrigin) {
     float distortFactor;
     vec3 shadowPos = relativeWorldToShadowScreen(shadowOrigin, distortFactor);
     if (any(notEqual(clamp(shadowPos.xy, 0.0, 1.0), shadowPos.xy))) return 1.0;
-    ivec2 texel = clamp(ivec2(shadowPos.xy * float(shadowMapResolution)),
-                        ivec2(0), ivec2(shadowMapResolution - 1));
-    return step(shadowPos.z - SHADOW_BIAS_DEPTH, texelFetch(shadowtex1, texel, 0).r);
+    return textureLod(shadowtex1, vec3(shadowPos.xy, shadowPos.z - SHADOW_BIAS_DEPTH), 0.0);
 }
 
 // 前向实体光照（直射 + 单 tap 阴影 + 半球天光 + 方块光）；无天光维度直射编译剔除
@@ -130,33 +143,31 @@ vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPo
                         vec3 lightDirWorld, vec3 directIrradiance, vec3 directTransmittance,
                         vec3 skyAmbient) {
     vec3 normalWorld = normalize(viewToWorldDirection(normalView));
+    vec2 lmPow4 = lm * lm;
+    lmPow4 *= lmPow4;
 
 #ifndef DIM_NO_DIRECT_LIGHT
-    vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
-    float distWorld = length(viewPos);
-
+    float skyGate = directSkylightGate(lm.y);
     float ndl = dot(normalWorld, lightDirWorld);
-    float sunVis = 1.0;
+    vec3 directTerm = vec3(0.0);
+    if (skyGate > DIRECT_SKYLIGHT_GATE_EPS && ndl > 0.0) {
+        float sunVis = 1.0;
 #ifndef DIM_NO_SHADOW
-    if (ndl > 0.0 && distWorld <= shadowDistance) {
-        vec3 shadowOrigin = relativeWorldPos
-                          + normalWorld * (SHADOW_BIAS_NORMAL * (1.0 + distWorld * 0.01)
-                                           * (2.0 - clamp(ndl, 0.0, 1.0)));
-        sunVis = shadowTex1HardVisibility(shadowOrigin);
-    }
+        float distWorld = length(viewPos);
+        if (distWorld <= shadowDistance) {
+            vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
+            vec3 shadowOrigin = relativeWorldPos
+                              + normalWorld * (SHADOW_BIAS_NORMAL * (1.0 + distWorld * 0.01)
+                                               * (2.0 - clamp(ndl, 0.0, 1.0)));
+            sunVis = shadowTex1HardVisibility(shadowOrigin);
+        }
 #endif
-
-    // 天光门（与延迟光照同窗同式，防止室内/洞穴超距漏直射）
-    float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);
-    skyGate *= skyGate;
-    skyGate *= skyGate;
-    vec3 directTerm = directIrradiance * directTransmittance * skyGate * (max(ndl, 0.0) * sunVis);
+        directTerm = directIrradiance * directTransmittance * skyGate * (ndl * sunVis);
+    }
 #else
     vec3 directTerm = vec3(0.0);
 #endif
 
-    vec2 lmPow4 = lm * lm;
-    lmPow4 *= lmPow4;
     float hemisphere = 0.6 + 0.4 * clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 irradiance = directTerm
                     + skyAmbient * (lmPow4.y * hemisphere)

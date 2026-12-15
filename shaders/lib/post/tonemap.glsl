@@ -54,8 +54,8 @@ vec3 agxDefaultContrastApprox6(vec3 x) {
            - 0.00232;
 }
 
-// AgX 色调映射，输出线性显示参考值（gamma 矫正在 final 完成）。
-vec3 agx(vec3 color) {
+// AgX 色调映射，直接输出 display-referred sRGB 近似域（免除最终输出再做 pow(2.2) + pow(1/2.2) 往返）。
+vec3 agxSrgb(vec3 color) {
     color = max(color, 0.0);
     color += exp2(min_ev); // 抬高黑位避免 log2(0)
     color *= AGX_ADDITIVE;
@@ -67,10 +67,12 @@ vec3 agx(vec3 color) {
     color = agxDefaultContrastApprox6(color);
 
     color = AgXOutsetMatrix * color;
-    color = max(color, 0.0);
-    color = pow(color, vec3(2.2)); // 回到线性域
+    return max(color, 0.0);
+}
 
-    return color;
+// AgX 色调映射，输出线性显示参考值（保持 applyTonemap 线性域约定）。
+vec3 agx(vec3 color) {
+    return pow(agxSrgb(color), vec3(2.2));
 }
 
 // ACES RRT+ODT 多项式拟合（Stephen Hill）。

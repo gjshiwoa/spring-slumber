@@ -1,8 +1,10 @@
 // 延迟初始化 pass（deferred1）：解包 gbuffer（colortex4/5）完成不透明几何光照与天空/云绘制，
-// 输出线性主颜色 colortex6、曝光归一化背景快照 colortex4（供水面折射/SSR）及顺序标记 colortex7。
+// 输出线性主颜色 colortex6 与曝光归一化背景快照 colortex4（供水面折射/SSR）；
+// colortex7 顺序标记已前移至 deferred pass，免除本 pass 全屏读写 colortex7。
 // SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV）。
 
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
+#define COLORTEX3_IS_3D
 
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"
@@ -24,23 +26,27 @@
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/fog.glsl"
 #include "/lib/atmosphere/clouds.glsl"
+#include "/lib/lighting/caustics.glsl"
 #include "/lib/lighting/shadow.glsl"
 #ifdef STAGE_FRAGMENT
-// 通用全屏 vsh 传入的帧数据（须位于 lighting.glsl 之前供 shadeSurface 直接引用）
-in vec2 vJitter;
-in vec3 vSunDirection;
-in vec3 vMoonDirection;
-in vec3 vLightDirection;
-in vec3 vDirectIrradiance;
-in vec3 vDirectTransmittance;
+// 通用全屏 vsh 传入的帧数据（全 flat 免去逐片元 IPA 插值，须位于 lighting.glsl 之前供 shadeSurface 直接引用）
+flat in vec2 vJitter;
+flat in vec3 vSunDirection;
+flat in vec2 vSunHorizDir;
+flat in vec3 vMoonDirection;
+flat in vec3 vLightDirection;
+flat in vec3 vLightDirView;
+flat in vec3 vDirectIrradiance;
+flat in vec3 vDirectTransmittance;
 #ifdef CLOUDS_2D
-in vec3 vCloudTransmittance;
+flat in vec3 vCloudTransmittance;
+flat in vec4 vCloudFieldUvRect;
 #endif
-in vec3 vSkyAmbient;
-in vec3 vSkyAmbientSun;
-in vec3 vSkyAmbientAnti;
-in vec3 vHorizon;
-in float vExposure; // 背景快照编码用
+flat in vec3 vSkyAmbient;
+flat in vec3 vSkyAmbientSun;
+flat in vec3 vSkyAmbientAnti;
+flat in vec3 vHorizon;
+flat in float vExposure; // 背景快照编码用
 flat in float vSkyLutValid;
 #endif
 #include "/lib/lighting/lighting.glsl"
@@ -50,16 +56,15 @@ flat in float vSkyLutValid;
 
 // 引擎输出指令须直接检查 SR 注入宏，避免旧版 OptiFine 误扫失活分支中的派生宏
 #if defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
-/* RENDERTARGETS: 4,6,7,31 */
+/* RENDERTARGETS: 4,6,31 */
 #else
-/* DRAWBUFFERS:467 */
+/* DRAWBUFFERS:46 */
 #endif
 
 layout(location = 0) out vec4 outBgSnapshot; // colortex4：曝光归一化背景快照
 layout(location = 1) out vec4 outColor;      // colortex6：线性场景主颜色
-layout(location = 2) out vec4 outMisc;       // colortex7：pass 顺序标记与其余槽位透传
 #ifdef SR_UPSCALE
-layout(location = 3) out vec4 outMotion;     // colortex31：SR 运动矢量
+layout(location = 2) out vec4 outMotion;     // colortex31：SR 运动矢量
 #endif
 
 void main() {
@@ -92,16 +97,25 @@ void main() {
         // 无大气维度使用常量天空色
         color = DIMENSION_SKY_COLOR;
 #if defined(END) && defined(STARS)
-        // 末地复用星盘覆盖虚空
-        vec3 skyDirView = screenToView(vec3(uv, 1.0));
+        // 末地复用星盘覆盖虚空（对称透视射线直算，免 mat4 乘法与透视除法）
+        vec3 skyDirView = vec3((uv * 2.0 - 1.0) / vec2(gbufferProjection[0].x, gbufferProjection[1].y), -1.0);
         vec3 skyDirWorld = normalize(viewToWorldDirection(skyDirView));
         color += getStars(skyDirWorld, vSunDirection, vMoonDirection);
 #endif
 #else
-        // 世界视线方向一次归一，供天空 LUT、天体与平面云共享
-        vec3 skyDirView = screenToView(vec3(uv, 1.0));
+        // 世界视线方向一次归一，供天空 LUT、边界雾、天体与平面云共享
+        vec3 skyDirView = vec3((uv * 2.0 - 1.0) / vec2(gbufferProjection[0].x, gbufferProjection[1].y), -1.0);
         vec3 skyDirWorld = normalize(viewToWorldDirection(skyDirView));
-        vec3 skyBase = getSkyColorWorld(skyDirWorld, vSunDirection, vMoonDirection, vHorizon, vSkyLutValid > 0.5);
+        float skyFogFactor = 0.0;
+#ifdef BOUNDARY_FOG
+        if (isEyeInWater == 0) {
+            float zenithFactor = boundaryFogZenithFactor(skyDirWorld.y);
+            skyFogFactor = zenithFactor * zenithFactor;
+        }
+#endif
+        vec3 horizonFogColor;
+        vec3 skyBase = getSkyAndHorizonWorld(skyDirWorld, vSunDirection, vMoonDirection, vHorizon,
+                                             vSkyLutValid > 0.5, skyFogFactor > 0.0, horizonFogColor);
 
         // 先对天空与云施加边界雾，再按真实云不透明度叠加天体，避免日晕被雾抹除
         vec3 celestial = getSunDiskWorld(skyDirWorld, vSunDirection);
@@ -116,17 +130,15 @@ void main() {
 #ifdef CLOUDS_2D
         vec4 cloud = getPlanarCloudsWorld(skyDirWorld, vLightDirection,
                                           vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
-                                          skyBase, true);
+                                          skyBase, vCloudFieldUvRect, true);
         cloudAlpha = cloud.a;
         color = mix(skyBase, cloud.rgb, cloudAlpha);
 #else
         color = skyBase;
 #endif
-        float skyFogFactor = 0.0;
-#ifdef BOUNDARY_FOG
-        skyFogFactor = applySkyBoundaryFog(color, skyDirWorld, vSunDirection, vMoonDirection,
-                                           vHorizon, vSkyLutValid > 0.5);
-#endif
+        if (skyFogFactor > 0.0) {
+            color = mix(color, horizonFogColor, skyFogFactor);
+        }
         // 使用真实云不透明度遮挡天体（不乘 1 - skyFogFactor），确保厚云完全遮日
         float celestialVis = 1.0 - smoothstep(0.08, 0.50, cloudAlpha);
         celestialVis *= celestialVis;
@@ -163,17 +175,14 @@ void main() {
         {
 #ifdef VOXY
             // LOD 已由独立深度重建位置，避免重复计算原版投影
-            vec3 viewPos = lodPositionValid ? surfaceViewPos : screenToView(vec3(uv, depth));
+            vec3 viewPos = lodPositionValid ? surfaceViewPos : screenToViewCanonical(uv, depth);
 #else
-            vec3 viewPos = screenToView(vec3(uv, depth));
+            vec3 viewPos = screenToViewCanonical(uv, depth);
 #endif
             color = shadeSurface(albedo, normalView, lm, viewPos, vDirectTransmittance, sssStrength,
                                  unpack2x16To4x8(gAlbedoSpec.ba));
         }
     }
-
-    // 写入 pass 顺序标记 1（标志已过 deferred），其余 colortex7 像素透传保值
-    outMisc = pixel == PASS_ORDER_MARKER_TEXEL ? vec4(1.0) : texelFetch(colortex7, pixel, 0);
 
 #ifdef SR_UPSCALE
     // 保留实体 MV（b > 0.5），其余像素按不透明深度写相机运动矢量

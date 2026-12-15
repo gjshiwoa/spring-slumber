@@ -52,21 +52,22 @@ vec2 bloomMiscRectMax() {
 }
 
 #ifdef CLOUDS_2D
-// colortex1 上云形状场的整数纹素矩形，位于 Bloom 图集右侧 4 texel 处。
+// colortex1 上云形状场的整数纹素矩形，贴底置于 Bloom 图集右侧 4 texel 处（y = 0，与 colortex7 杂项簇等高缩小联合包围盒）。
 vec4 cloudFieldRect() {
     vec2 bufSize = vec2(textureSize(colortex1, 0));
-    vec2 origin = ceil(bloomTileRectMax() * bufSize) + 4.0;
+    vec2 origin = vec2(ceil(bloomTileRectMax().x * bufSize.x) + 4.0, 0.0);
     return vec4(origin, vec2(CLOUDS_2D_FIELD_RES));
 }
 #endif
 
-// 计算第 k 级 tile 的 13-tap 下采样（k = 0 源自 colortex6，其余逐级链接）。
+// 计算第 k 级 tile 的下采样：k = 0 从全分辨率 colortex6 跳降至 1/4，4-tap 对角双线性恰好等权覆盖 4x4=16 纹素；
+// 其余 2x 逐级下采样沿用 13-tap 能量守恒核。
 vec3 bloomDownsampleTile(int k, vec2 tileLocal) {
     if (k == 0) {
         vec2 srcTexel = 1.0 / vec2(viewWidth, viewHeight);
         vec4 clampRect = vec4(srcTexel * 0.5, 1.0 - srcTexel * 0.5);
         // 钳至 R11F_G11F_B10F 有限域，防高光极值溢出成 Inf。
-        return clamp(downsample13Tap(colortex6, tileLocal, BLOOM_BLUR_STEP * srcTexel, clampRect),
+        return clamp(tentFilter4(colortex6, tileLocal, BLOOM_BLUR_STEP * srcTexel, clampRect),
                      vec3(0.0), vec3(65000.0));
     }
     vec4 srcRect = bloomTileRect(k - 1);
@@ -88,12 +89,14 @@ vec3 bloomUpsampleTile(int k, vec2 tileLocal, ivec2 pixel) {
     return fine * BLOOM_WEIGHTS[k] + coarse;
 }
 
-// 合并入口：对 tile0 做 4-tap tent 放大并除以权重和归一。
+// 合并入口：tile0 已在 composite14 经 9-tap tent 放大平滑，全分辨率单次硬件双线性采样并除以权重和归一。
 vec3 getBloom(vec2 screenUv) {
-    vec4 rect0 = bloomTileRect(0);
-    vec2 bufTexel = 1.0 / vec2(textureSize(colortex1, 0));
-    vec4 clampRect = vec4(rect0.xy + bufTexel * 0.5, rect0.xy + rect0.zw - bufTexel * 0.5);
-    vec2 uv = clamp(rect0.xy + screenUv * rect0.zw, clampRect.xy, clampRect.zw);
-    return tentFilter4(colortex1, uv, 0.5 * bufTexel, clampRect) / BLOOM_WEIGHT_SUM;
+    vec2 bufSize = vec2(textureSize(colortex1, 0));
+    vec2 invBufSize = 1.0 / bufSize;
+    vec2 size0 = max(floor(bufSize * 0.25), vec2(1.0));
+    vec2 halfTexel = 0.5 * invBufSize;
+    vec2 rectMax = size0 * invBufSize;
+    vec2 uv = clamp(screenUv * rectMax, halfTexel, rectMax - halfTexel);
+    return textureLod(colortex1, uv, 0.0).rgb * (1.0 / BLOOM_WEIGHT_SUM);
 }
 #endif

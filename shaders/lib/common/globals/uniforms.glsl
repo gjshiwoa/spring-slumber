@@ -11,7 +11,11 @@ uniform sampler2D specular; // labPBR 高光贴图（r=光滑度, g=F0, b=孔隙
 // ---- 渲染缓冲（gbuffers 阶段仅可经 gaux1~4 采样 colortex4~7）----
 uniform sampler2D colortex1; // Bloom 金字塔图集 + 右侧云形状场槽位
 uniform sampler2D colortex2; // 外部 4 通道云噪声纹理（deferred / composite 只读）
-uniform sampler2D colortex3; // TAA 历史缓冲（rgb=上帧HDR, a=上帧线性深度）
+#ifdef COLORTEX3_IS_3D
+uniform sampler3D colortex3; // deferred 阶段复用为 3D 水焦散纹理（不占用额外槽位，与 composite 2D TAA 历史隔离）
+#else
+uniform sampler2D colortex3; // TAA 历史缓冲（rgb=上帧Reinhard压缩域, a=上帧线性深度）
+#endif
 uniform sampler2D colortex4; // gbuffer（打包 albedo + specular）；deferred_init 后覆写为曝光归一化背景快照
 uniform sampler2D colortex5; // gbuffer（八面体观察空间法线 + 原始 lmcoord）
 uniform sampler2D colortex6; // 线性 HDR 主颜色缓冲
@@ -67,7 +71,7 @@ uniform mat4 shadowModelView;
 uniform mat4 shadowProjection;
 uniform mat4 shadowModelViewInverse;
 uniform sampler2DShadow shadowtex0; // 全几何阴影深度（开启硬件 PCF）
-uniform sampler2D shadowtex1;       // 仅不透明阴影深度（裸值）
+uniform sampler2DShadow shadowtex1; // 仅不透明阴影深度（开启硬件 PCF）
 uniform sampler2D shadowcolor0;     // 透射色 / 水焦散（a 通道含水标记）
 
 // ---- Voxy 远景 LOD ----

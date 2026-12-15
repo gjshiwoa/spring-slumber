@@ -19,7 +19,11 @@
 #include "/lib/atmosphere/clouds.glsl"
 
 VARYING vec2 vTexCoord;
+flat VARYING vec4 vTargetRectPx;
 #if BLOOM_LEVEL == 0
+flat VARYING vec2 vMiscBboxMax;
+#endif
+#if BLOOM_LEVEL == 0 && !defined(DIM_NO_ATMOSPHERE)
 VARYING float vSkyObserverRadius;
 VARYING vec3 vSkyHorizon;
 VARYING vec3 vSkySunDirection;
@@ -50,31 +54,32 @@ layout(location = 0) out vec4 outColor;
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec2 pixelF = vec2(pixel);
-    // 仅更新当前 BLOOM_LEVEL，整数像素边界对齐 bloomTilePixelRect 避免边缘串色
-    vec4 targetRectPx = bloomTilePixelRect(BLOOM_LEVEL);
-    bool inTargetTile = all(greaterThanEqual(pixelF, targetRectPx.xy))
-                     && all(lessThan(pixelF, targetRectPx.xy + targetRectPx.zw));
+    // 仅更新当前 BLOOM_LEVEL，整数像素边界对齐 VS 预计算的 vTargetRectPx 避免边缘串色与逐片元循环
+    bool inTargetTile = all(greaterThanEqual(pixelF, vTargetRectPx.xy))
+                     && all(lessThan(pixelF, vTargetRectPx.xy + vTargetRectPx.zw));
     if (inTargetTile) {
-        vec2 tileLocal = (pixelF + 0.5 - targetRectPx.xy) / targetRectPx.zw;
+        vec2 tileLocal = (pixelF + 0.5 - vTargetRectPx.xy) / vTargetRectPx.zw;
         outColor = vec4(bloomUpsampleTile(BLOOM_LEVEL, tileLocal, pixel), 1.0);
     }
 
 #if BLOOM_LEVEL == 0
-    vec2 bloomBboxMax = bloomTileRectMax();
-    bool inBloomBbox = all(lessThanEqual(vTexCoord, bloomBboxMax));
-    bool inMiscBbox = all(lessThanEqual(vTexCoord, max(bloomBboxMax, bloomMiscRectMax())));
+    bool inMiscBbox = all(lessThanEqual(vTexCoord, vMiscBboxMax));
 
-    // colortex1 与 colortex7 槽位在 UV 上重叠但彼此独立；包围盒内复制回写，盒外写 0 免回读
-    if (!inTargetTile) outColor = inBloomBbox ? texelFetch(colortex1, pixel, 0) : vec4(0.0);
+    // final 仅消费 tile0，tile1~5 在本 pass 后无任何读者，非目标区域直接清零免回读 colortex1
+    if (!inTargetTile) outColor = vec4(0.0);
 
-    // colortex7 天空 view LUT：太阳（上半）与月亮（下半）半区重算；无大气维度跳过
-    bool inSkyLut = false;
+    if (pixel == exposureTexel()) {
+        // 自动曝光槽位：单纹素测光平滑，rg 同步保存本帧新曝光与上帧生效曝光供 TAA 重映射
+        outMisc = vec4(adaptedExposurePair(targetExposure(sceneAverageLuminance())), 0.0, 1.0);
+    } else if (pixel == PASS_ORDER_MARKER_TEXEL) {
+        // 帧末复位 pass 顺序标记，须在透传分支前执行
+        outMisc = vec4(0.0);
+    }
 #ifndef DIM_NO_ATMOSPHERE
-    inSkyLut = pixel.y < 2 * SKYVIEW_LUT_H
-            && pixel.x >= SKYVIEW_LUT_ORIGIN_X
-            && pixel.x <  SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W;
-#endif
-    if (inSkyLut) {
+    else if (pixel.y < 2 * SKYVIEW_LUT_H
+          && pixel.x >= SKYVIEW_LUT_ORIGIN_X
+          && pixel.x <  SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W) {
+        // colortex7 天空 view LUT：太阳（上半）与月亮（下半）半区重算
         ivec2 localPos = ivec2(pixel.x - SKYVIEW_LUT_ORIGIN_X, pixel.y % SKYVIEW_LUT_H);
         bool sunHalf = pixel.y >= SKYVIEW_LUT_H;
         vec3 lightDirection = sunHalf ? vSkySunDirection : vSkyMoonDirection;
@@ -94,12 +99,17 @@ void main() {
     else if (pixel.x < SKYBOX_LUT_SIZE && pixel.y < SKYBOX_LUT_SIZE) {
         // 云层天空盒（[0,256)^2 八面体，快路径无抖动），供水面反射未命中 SSR 时单次采样
         vec3 skyboxDir = cloudSkyboxDir(pixel);
-        vec3 skyboxBase = skyboxDir.y > -0.05
-            ? getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, frameCounter > 1)
-            : vec3(0.0);
-        outMisc = getPlanarCloudsWorld(skyboxDir, vLightDirection,
-                                       vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
-                                       skyboxBase, false);
+        // 云层下方仰视时下半球必然被行星遮挡，直接早退跳过球壳求交与卷云判定
+        if (skyboxDir.y < -0.05 && cameraPosition.y < CLOUDS_2D_HEIGHT) {
+            outMisc = vec4(0.0);
+        } else {
+            vec3 skyboxBase = skyboxDir.y > -0.05
+                ? getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, frameCounter > 1)
+                : vec3(0.0);
+            outMisc = getPlanarCloudsWorld(skyboxDir, vLightDirection,
+                                           vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
+                                           skyboxBase, vec4(0.0), false);
+        }
     }
 #endif
 #if defined(AERIAL_PERSPECTIVE) && !defined(FOG_UNIFIED_COLOR)
@@ -111,13 +121,8 @@ void main() {
                                  vSkyMoonDirection, vSkyMoonOpticalDepth, vSkyMoonAmbientField);
     }
 #endif
-    else if (pixel == exposureTexel()) {
-        // 自动曝光槽位：仅单纹素执行测光与平滑
-        outMisc = vec4(adaptedExposure(targetExposure(sceneAverageLuminance())), 0.0, 0.0, 1.0);
-    } else if (pixel == PASS_ORDER_MARKER_TEXEL) {
-        // 帧末复位 pass 顺序标记，须在透传分支前执行
-        outMisc = vec4(0.0);
-    } else {
+#endif // !DIM_NO_ATMOSPHERE
+    else {
         // 其余槽位在包围盒内透传保值，盒外无读者写 0
         outMisc = inMiscBbox ? texelFetch(colortex7, pixel, 0) : vec4(0.0);
     }
@@ -135,11 +140,15 @@ void main() {
 void main() {
     vec4 pos = ftransform();
     vec2 quadUv = pos.xy / pos.w * 0.5 + 0.5;
-    // 压缩 quad 到图集（与 BLOOM_LEVEL 0 时的 colortex7 槽位）包围盒
+    // 压缩 quad 到图集（与 BLOOM_LEVEL 0 时的 colortex7 槽位）包围盒，并预传目标矩形给片元阶段
     vec2 rectMax = bloomTileRectMax();
+    vTargetRectPx = bloomTilePixelRect(BLOOM_LEVEL);
 #if BLOOM_LEVEL == 0
-    rectMax = max(rectMax, bloomMiscRectMax());
+    vec2 miscMax = bloomMiscRectMax();
+    rectMax = max(rectMax, miscMax);
+    vMiscBboxMax = miscMax;
 
+#ifndef DIM_NO_ATMOSPHERE
     // 逐帧 LUT 常量在顶点阶段计算一次，避免片段逐纹素重复求值
     vSkyObserverRadius = EARTH_RADIUS + max(cameraPosition.y, 1.0);
     vSkyHorizon = observerHorizonGeometry();
@@ -162,6 +171,7 @@ void main() {
     vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
     float cloudSkyLutValid; // 烘焙无条件执行，不消费有效性标记
     vSkyAmbient = skyAmbientColor(cloudSkyLutValid);
+#endif
 #endif
 #endif
     vec2 rectUv = quadUv * rectMax;

@@ -29,14 +29,9 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
     vec2 lm = remapLightmap(unpack16To2x8((abs(detail.b) - 1.0) / 65535.0));
     if (detail.b < 0.0) {
         vec3 normalW = normalize(mat3(vxModelViewInv) * decodeOctahedral(detail.rg));
-        float footprint = max(-viewPos.z, 1.0) * 2.0 /
-            max(abs(gbufferProjection[1][1]) * viewHeight, 1.0);
-#if defined(EFFECTIVE_RENDER_SCALE)
-        footprint /= renderRegionScale().y;
-#endif
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
             lightDirection, horizon, skyLutValid, directIrradiance, directTransmittance, skyAmbient,
-            snapshotDecodeScale, jitterUv, normalW, footprint);
+            snapshotDecodeScale, jitterUv, normalW);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);
         color = mix(color, lit, texcolor.a);

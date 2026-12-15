@@ -1,6 +1,7 @@
 // deferred3：合成 Voxy 最近半透明层至 colortex6，并同步更新 colortex4 背景快照。
 // 位于 deferred2 之后、原版 water 之前；未启用 VOXY 时退化为 colortex6 透传。
 
+#define COLORTEX3_IS_3D
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"
 #include "/lib/common/utils/packing.glsl"
@@ -38,15 +39,15 @@
 layout(location = 0) out vec4 outColor;
 #ifdef VOXY
 layout(location = 1) out vec4 outSnapshot;
-in vec2 vJitter;
-in vec3 vSunDirection;
-in vec3 vMoonDirection;
-in vec3 vLightDirection;
-in vec3 vDirectIrradiance;
-in vec3 vDirectTransmittance;
-in vec3 vSkyAmbient;
-in vec3 vHorizon;
-in float vExposure;
+flat in vec2 vJitter;
+flat in vec3 vSunDirection;
+flat in vec3 vMoonDirection;
+flat in vec3 vLightDirection;
+flat in vec3 vDirectIrradiance;
+flat in vec3 vDirectTransmittance;
+flat in vec3 vSkyAmbient;
+flat in vec3 vHorizon;
+flat in float vExposure;
 flat in float vSkyLutValid;
 #endif
 

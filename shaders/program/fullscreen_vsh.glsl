@@ -8,26 +8,33 @@
 #ifdef STAGE_VERTEX
 
 out vec2 vTexCoord;
-out vec2 vJitter;
-out float vExposure;
-out vec3 vSunDirection;
-out vec3 vMoonDirection;
-out vec3 vLightDirection;
-out float vSunHeight;
-out float vMoonHeight;
-out float vNoonFactor;
-out float vNightFactor;
-out vec3 vDirectIrradiance;
+flat out vec2 vJitter;
+flat out float vExposure;
+#ifdef FULLSCREEN_TAA_REPROJECT
+flat out float vInvExposure;
+flat out float vExposureRatio;
+#endif
+flat out vec3 vSunDirection;
+flat out vec2 vSunHorizDir;
+flat out vec3 vMoonDirection;
+flat out vec3 vLightDirection;
+flat out vec3 vLightDirView;
+flat out float vSunHeight;
+flat out float vMoonHeight;
+flat out float vNoonFactor;
+flat out float vNightFactor;
+flat out vec3 vDirectIrradiance;
 #ifdef FULLSCREEN_DIRECT_TRANSMITTANCE
-out vec3 vDirectTransmittance;
+flat out vec3 vDirectTransmittance;
 #endif
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
-out vec3 vCloudTransmittance;
+flat out vec3 vCloudTransmittance;
+flat out vec4 vCloudFieldUvRect;
 #endif
-out vec3 vSkyAmbient;
-out vec3 vSkyAmbientSun;
-out vec3 vSkyAmbientAnti;
-out vec3 vHorizon;
+flat out vec3 vSkyAmbient;
+flat out vec3 vSkyAmbientSun;
+flat out vec3 vSkyAmbientAnti;
+flat out vec3 vHorizon;
 flat out float vSkyLutValid;
 
 void main() {
@@ -41,11 +48,23 @@ void main() {
 #endif
     vJitter = taaJitterUV();
 
+#ifdef FULLSCREEN_TAA_REPROJECT
+    vec2 expPair = readAdaptedExposurePair();
+    float exposure = expPair.x;
+    vExposure = (exposure > 1e-4 && exposure < 1e4) ? exposure : 1.0; // 无效槽位回退 1.0
+    float prevExposure = (expPair.y > 1e-4 && expPair.y < 1e4) ? expPair.y : vExposure;
+    vInvExposure = 1.0 / vExposure;
+    vExposureRatio = vExposure / prevExposure;
+#else
     float exposure = readAdaptedExposure();
     vExposure = (exposure > 1e-4 && exposure < 1e4) ? exposure : 1.0; // 无效槽位回退 1.0
+#endif
 
     vSunDirection = normalize(viewToWorldDirection(sunPosition));
+    float sunHorizLen = length(vSunDirection.xz);
+    vSunHorizDir = sunHorizLen > 1e-4 ? (vSunDirection.xz / sunHorizLen) : vec2(0.0);
     vMoonDirection = normalize(viewToWorldDirection(moonPosition));
+    vLightDirView = normalize(shadowLightPosition);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
 
     // 统一时间因子与大气顶直射辐照度
@@ -62,8 +81,10 @@ void main() {
     vDirectTransmittance = exp(-opticalDepthToSpace(r, vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
 #endif
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
-    // 云层海拔处主光源透射率（与相机高度解耦）
+    // 云层海拔处主光源透射率（与相机高度解耦）与云形状场归一化矩形（免片元逐像素查表）
     vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
+    vec2 invCloudBuf = 1.0 / vec2(textureSize(colortex1, 0));
+    vCloudFieldUvRect = cloudFieldRect() * invCloudBuf.xyxy;
 #endif
     vHorizon = observerHorizonGeometry();
 

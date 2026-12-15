@@ -17,6 +17,18 @@ vec2 unpack16To2x8(float data) {
     return vec2(float((p >> 8) & 255), float(p & 255)) / 255.0;
 }
 
+// 1 个 16bit 值 <-> 2 个 8bit 通道（用于 RGBA8 纹理高精度存储，读取端须用 texelFetch）
+vec2 pack16To2x8(float data) {
+    int q = int(clamp(data, 0.0, 1.0) * 65535.0 + 0.5);
+    return vec2(float((q >> 8) & 255), float(q & 255)) / 255.0;
+}
+
+float unpack2x8To16(vec2 data) {
+    int hi = int(clamp(data.x, 0.0, 1.0) * 255.0 + 0.5);
+    int lo = int(clamp(data.y, 0.0, 1.0) * 255.0 + 0.5);
+    return float((hi << 8) | lo) / 65535.0;
+}
+
 // 4 个 8bit 值 <-> 2 个 16bit 通道
 vec2 pack4x8To2x16(vec4 abcd) {
     ivec4 quantized = ivec4(clamp(abcd, 0.0, 1.0) * 255.0);

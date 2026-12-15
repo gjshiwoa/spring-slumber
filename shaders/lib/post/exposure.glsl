@@ -35,9 +35,22 @@ float adaptedExposure(float target) {
     return mix(prev, target, 1.0 - exp(-frameTime * AUTO_EXPOSURE_RATE));
 }
 
+// 返回 vec2(本帧新曝光, 上帧实际生效曝光)，供 colortex7.rg 同步存储以便 TAA 历史曝光重映射。
+vec2 adaptedExposurePair(float target) {
+    float prevRaw = texelFetch(colortex7, exposureTexel(), 0).r;
+    float prevUsed = (prevRaw > 1e-4 && prevRaw < 1e4) ? prevRaw : 1.0;
+    float curr = prevRaw <= 0.0 ? target : mix(prevRaw, target, 1.0 - exp(-frameTime * AUTO_EXPOSURE_RATE));
+    return vec2(curr, prevUsed);
+}
+
 // 读取已适应的曝光系数。
 float readAdaptedExposure() {
     return texelFetch(colortex7, exposureTexel(), 0).r;
+}
+
+// 读取 vec2(当前帧曝光, 上一帧生效曝光)。
+vec2 readAdaptedExposurePair() {
+    return texelFetch(colortex7, exposureTexel(), 0).rg;
 }
 
 #endif

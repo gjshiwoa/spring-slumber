@@ -12,6 +12,7 @@
 #include "/lib/compat/voxy/scene.glsl"
 #include "/lib/post/exposure.glsl"
 #include "/lib/lighting/ambient.glsl"
+#define FULLSCREEN_TAA_REPROJECT
 #include "/program/fullscreen_vsh.glsl"
 #include "/lib/post/taa.glsl"
 
@@ -20,8 +21,9 @@
 
 // 通用全屏 vsh 传入的帧数据
 in vec2 vTexCoord;
-in vec2 vJitter;
-in float vExposure; // 上一帧自适应曝光，用于钳制域归一化
+flat in vec2 vJitter;
+flat in float vInvExposure;   // 1 / 本帧曝光
+flat in float vExposureRatio; // 本帧曝光 / 上帧生效曝光，用于压缩域历史重映射
 
 // 引擎输出指令须直接检查 SR 注入宏，避免旧版 OptiFine 将失活分支中的派生宏误判为启用
 #if defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
@@ -30,9 +32,9 @@ in float vExposure; // 上一帧自适应曝光，用于钳制域归一化
 /* DRAWBUFFERS:63 */
 #endif
 
-layout(location = 0) out vec4 outColor;   // colortex6：解析后的场景颜色
+layout(location = 0) out vec4 outColor;   // colortex6：解析后的线性 HDR 场景颜色
 #ifndef SR_UPSCALE
-layout(location = 1) out vec4 outHistory; // colortex3：rgb = 混合色，a = 锚点线性深度
+layout(location = 1) out vec4 outHistory; // colortex3：rgb = Reinhard 压缩域历史色，a = 锚点线性深度
 #endif
 
 void main() {
@@ -40,17 +42,22 @@ void main() {
     // SR 接管时透传超分结果，不可 discard 以维持缓冲翻转语义
     outColor = texelFetch(colortex6, ivec2(gl_FragCoord.xy), 0);
 #else
+    vec3 historyColor;
     float historyDepth;
     float debugValue;
-    vec3 color = resolveTAA(vTexCoord, ivec2(gl_FragCoord.xy), vJitter, vExposure, historyDepth, debugValue);
+    vec3 color = resolveTAA(
+        vTexCoord, ivec2(gl_FragCoord.xy), vJitter, vInvExposure, vExposureRatio,
+        historyColor, historyDepth, debugValue
+    );
 
 #if TAA_DEBUG_VIEW > 0
     // 诊断值写入 alpha，保持 RGB 不变以免干扰 bloom 与自动曝光
     outColor = vec4(color, debugValue);
 #else
-    outColor = vec4(color, 1.0);
+    // alpha 携带几何/天空标记（1=几何, 0=天空），供 final RCAS 跳过天空免再读 colortex3
+    outColor = vec4(color, historyDepth < TAA_DEPTH_SENTINEL * 0.999 ? 1.0 : 0.0);
 #endif
-    outHistory = vec4(color, historyDepth);
+    outHistory = vec4(historyColor, historyDepth);
 #endif
 }
 
