@@ -36,7 +36,7 @@ void waterReflectionHitFog(inout vec3 color, vec3 surfaceViewPos, float surfaceW
 #ifdef WATER_FOG
         vec3 segDirW = segDist > 1e-4 ? normalize(viewToWorldDirection(segView)) : vec3(0.0, -1.0, 0.0);
         vec3 fogLit = waterUnderwaterFogColor(segDirW, lightDirWorld, directIrradiance, skyAmbient);
-        color *= exp(-WATER_UW_ABSORPTION * segDist);
+        color *= exp(-waterUwAbsorption() * segDist);
         color = mix(color, fogLit, 1.0 - exp(-segDist / WATER_UW_VISIBILITY));
 #endif
     } else {
@@ -44,10 +44,11 @@ void waterReflectionHitFog(inout vec3 color, vec3 surfaceViewPos, float surfaceW
         float hitWorldY = viewToRelativeWorld(hitViewPos).y + cameraPosition.y;
         if (hitWorldY < surfaceWorldY - 0.2) {
 #ifdef WATER_FOG
-            vec3 fogLit = waterFogLitColor(WATER_FOG_COLOR, directIrradiance, skyAmbient, WATER_FOG_SUN_SCALE, WATER_FOG_SKY_SCALE,
+            vec3 reflFogBase = waterRainDesatColor(WATER_FOG_COLOR);
+            vec3 fogLit = waterFogLitColor(reflFogBase, directIrradiance, skyAmbient, WATER_FOG_SUN_SCALE, WATER_FOG_SKY_SCALE,
                                            WATER_FOG_BRIGHTNESS)
                         * clamp(lm.y, 0.0, 1.0);
-            color *= exp(-(vec3(1.0) - WATER_FOG_COLOR) * segDist * WATER_FOG_TRANSMIT);
+            color *= exp(-(vec3(1.0) - reflFogBase) * segDist * WATER_FOG_TRANSMIT);
             color = mix(color, fogLit, 1.0 - exp(-segDist / WATER_MIST_VISIBILITY));
 #endif
         } else {

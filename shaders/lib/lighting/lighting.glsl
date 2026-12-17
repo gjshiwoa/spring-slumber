@@ -17,10 +17,17 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
 #ifndef DIM_NO_DIRECT_LIGHT
     vec3 lightDirWorld = vLightDirection;
 
-    // 植被 SSS wrap 漫反射余弦（水下适当收敛以防海草/海带在阴影中泛荧光绿）；sssStrength = 0 时退化为 max(ndl, 0)
+    // 植被 SSS：wrap 漫反射 + 薄片背光透射（正逆光不归零）；水下仅温和收敛 SSS 增量，避免背光硬截断发黑或泛荧光绿
     float ndl = dot(normalWorld, lightDirWorld);
-    float sssWrap = SSS_WRAP_MAX * sssStrength * (isEyeInWater == 1 ? 0.45 : 1.0);
-    float ndlWrapped = clamp((ndl + sssWrap) / (1.0 + sssWrap), 0.0, 1.0);
+    float ndlPos = max(ndl, 0.0);
+    float ndlWrapped = ndlPos;
+    if (sssStrength > 0.0) {
+        float sssWrap = SSS_WRAP_MAX * sssStrength;
+        float wrapped = clamp((ndl + sssWrap) / (1.0 + sssWrap), 0.0, 1.0);
+        float backlit = max(-ndl, 0.0) * (SSS_BACKLIT_MAX * sssStrength);
+        float sssContrib = max(max(wrapped, backlit) - ndlPos, 0.0);
+        ndlWrapped = ndlPos + sssContrib * (isEyeInWater == 1 ? SSS_UNDERWATER_SCALE : 1.0);
+    }
 
     // 直射天光门（水下浅中水保通透、深水随天光平滑衰减，陆地保留洞穴低天光反漏光门控）
     float skyGate = directSkylightGate(lm.y);
@@ -100,12 +107,13 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
     vec3 directSpecular = vec3(0.0);
 #endif
 
-    // 方向性冷暖天空环境光：复用顶点预归一的水平太阳朝向（vSunHorizDir 为 0 时自动退化为 0.5）
+    // 方向性冷暖天空环境光 + 阳光间接反弹：复用顶点预归一的水平太阳朝向（vSunHorizDir 为 0 时自动退化为 0.5）
     float sunFacing = dot(normalWorld.xz, vSunHorizDir) * 0.5 + 0.5;
     vec3 sideAmbient = mix(vSkyAmbientAnti, vSkyAmbientSun, sunFacing);
     float upMix = clamp(normalWorld.y, 0.0, 1.0);
     float downScale = 0.6 + 0.4 * clamp(normalWorld.y + 1.0, 0.0, 1.0);
-    vec3 skyIrradiance = mix(sideAmbient, vSkyAmbient, upMix) * (lmPow4.y * downScale);
+    vec3 sunBounce = surfaceSunAmbientBounce(vLightDirection, vDirectIrradiance, directTransmittance);
+    vec3 skyIrradiance = (mix(sideAmbient, vSkyAmbient, upMix) + sunBounce) * (lmPow4.y * downScale);
 
     // 方块光（近距幂衰减 + 线性小地板）
     vec3 blockIrradiance = TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE);

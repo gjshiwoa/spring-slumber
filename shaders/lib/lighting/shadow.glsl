@@ -75,10 +75,13 @@ vec3 sampleShadowVisibility(vec3 relativeWorldPos, vec3 normalWorld, vec3 lightD
                             float waterSkyAtten) {
     if (distWorld > shadowDistance) return vec3(1.0);
 
-    // 世界空间法向偏移（随距离与坡度放大），避免自阴影痤疮
+    // 世界空间法向偏移（随距离与坡度放大），避免自阴影痤疮；
+    // 植被背光面翻转偏移方向并按 |ndl| 对称缩放，防止薄片纸片自遮挡吞掉 SSS 与水焦散
+    float biasNdl = sssStrength > 0.0 ? abs(ndl) : clamp(ndl, 0.0, 1.0);
+    vec3 biasNormal = (sssStrength > 0.0 && ndl < 0.0) ? -normalWorld : normalWorld;
     vec3 shadowOrigin = relativeWorldPos
-                      + normalWorld * (SHADOW_BIAS_NORMAL * (1.0 + distWorld * 0.01)
-                                       * (2.0 - clamp(ndl, 0.0, 1.0)));
+                      + biasNormal * (SHADOW_BIAS_NORMAL * (1.0 + distWorld * 0.01)
+                                      * (2.0 - biasNdl));
 
     float distortFactor;
     vec3 shadowPos = relativeWorldToShadowScreen(shadowOrigin, distortFactor);

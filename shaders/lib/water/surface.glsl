@@ -182,6 +182,7 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
         biomeLin = mix(vec3(rgbToLuma(biomeLin)), biomeLin, WATER_FOG_BIOME_SAT);
         vec3 fogBase = clamp(mix(WATER_FOG_COLOR, biomeLin, WATER_FOG_BIOME_MIX),
                              vec3(0.0), vec3(1.0));
+        fogBase = waterRainDesatColor(fogBase);
         float sunNdl = clamp(dot(normalW, lightDirWorld), 0.0, 1.0);
         float sunLift = mix(1.0, sunNdl * sunNdl * sunNdl, WATER_DIFFUSE_STRENGTH);
         vec3 fogLit = waterFogLitColor(fogBase, directIrradianceLit * sunLift, skyAmbient, WATER_FOG_SUN_SCALE, WATER_FOG_SKY_SCALE,
@@ -196,14 +197,19 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
         float mistFactor = 1.0 - exp(-deep / WATER_MIST_VISIBILITY);
         color = mix(color, fogLit, mistFactor);
 
-        // 逆光浪尖前向散射（Water SSS）：迎光波脊透出温润青翠光泽（WATER_SSS_POWER = 4.0）
-        vec3 sssH = normalize(lightDirWorld + normalW * WATER_SSS_DISTORT);
-        float sssBase = clamp(dot(viewDirW, -sssH), 0.0, 1.0);
-        float sssDot = sssBase * sssBase;
-        sssDot *= sssDot;
-        float sssWave = clamp(waveCrest * 0.65 + (1.0 - max(dot(normalW, faceNormalW), 0.0)) * 2.2, 0.0, 1.0);
-        float sssDepth = smoothstep(0.15, 2.5, deep);
-        color += fogBase * directIrradianceLit * (sssDot * sssWave * sssDepth * WATER_SSS_STRENGTH * clamp(lm.y, 0.0, 1.0));
+        // 水体前向次表面散射（Water SSS）：压缩日光垂向倾角并沿波面切向斜率扰动，以 HG 相函数塑造宽广自然的逆光波脊透光
+        vec3 normalSlope = normalW - faceNormalW * dot(normalW, faceNormalW);
+        vec3 sssLight = normalize(vec3(lightDirWorld.x, lightDirWorld.y * WATER_SSS_SUN_Y_SCALE, lightDirWorld.z));
+        vec3 sssDir = normalize(sssLight - normalSlope * WATER_SSS_DISTORT);
+        float sssCos = clamp(dot(viewDirW, sssDir), -1.0, 1.0);
+        float sssPhase = waterUwPhaseHG(sssCos, WATER_SSS_PHASE_G);
+        float crestShape = smoothstep(0.12, 0.92, waveCrest);
+        float sssCrest = mix(0.35, crestShape, clamp(waveAmp * 8.0, 0.0, 1.0));
+        float frontSlope = clamp(dot(normalSlope, -viewDirW) * 1.6, 0.0, 0.45);
+        float sssWave = clamp(0.15 + sssCrest * 0.65 + frontSlope, 0.0, 1.0);
+        float sssDepth = smoothstep(0.20, 2.8, deep);
+        vec3 sssTint = mix(fogBase, vec3(0.06, 0.86, 0.78), 0.35);
+        color += sssTint * directIrradianceLit * (sssPhase * sssWave * sssDepth * WATER_SSS_STRENGTH * clamp(lm.y, 0.0, 1.0));
     }
 #endif
 

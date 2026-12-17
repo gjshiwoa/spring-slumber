@@ -7,9 +7,22 @@
 
 #ifdef WATER_FOG
 
-// 雾色光照：半去饱和太阳直射 + 天空环境 + 基础地板，按路径系数缩放。
+// 雨天适度收敛水体基色饱和度，避免阴雨灰天中水面透射与水雾发蓝跳戏
+vec3 waterRainDesatColor(vec3 baseColor) {
+    if (rainStrength <= 0.0) return baseColor;
+    return mix(baseColor, vec3(rgbToLuma(baseColor)), WATER_RAIN_DESAT * rainStrength);
+}
+
+// 水下比尔-朗伯吸收系数：雨天温和收敛三通道吸收差，避免阴雨天水下发蓝过重
+vec3 waterUwAbsorption() {
+    if (rainStrength <= 0.0) return WATER_UW_ABSORPTION;
+    float meanAbs = dot(WATER_UW_ABSORPTION, vec3(0.3333));
+    return mix(WATER_UW_ABSORPTION, vec3(meanAbs), WATER_RAIN_DESAT * 0.65 * rainStrength);
+}
+
+// 雾色光照：太阳直射 + 天空环境 + 基础地板，按路径系数缩放。
 vec3 waterFogLitColor(vec3 fogBase, vec3 directIrradiance, vec3 skyAmbient, float sunScale, float skyScale, float brightness) {
-    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.5);
+    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.70);
     return fogBase * (sunTint * sunScale
                     + skyAmbient * skyScale
                     + MIN_AMBIENT) * brightness;
@@ -46,9 +59,10 @@ vec3 waterUnderwaterFogColor(vec3 dirWorld, vec3 lightDirWorld,
     float phase = waterUwPhaseHG(cosTheta, WATER_UW_PHASE_G);
     float sunScatter = 1.0 + WATER_UW_SUN_PHASE_STRENGTH * max(phase - 0.5, 0.0) * (1.0 - 0.8 * rainStrength);
 
-    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.45);
+    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.65);
     vec3 scatterTint = mix(WATER_UW_SCATTER_COLOR, vec3(0.28, 0.84, 0.96),
                            clamp((phase - 0.8) * 0.25, 0.0, 0.5));
+    scatterTint = waterRainDesatColor(scatterTint);
     return scatterTint * (sunTint * (WATER_UW_SUN_SCALE * sunScatter)
                         + skyAmbient * WATER_UW_SKY_SCALE
                         + MIN_AMBIENT)
@@ -56,7 +70,7 @@ vec3 waterUnderwaterFogColor(vec3 dirWorld, vec3 lightDirWorld,
 }
 
 #if defined(WATER_UW_GODRAYS) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
-// 极简水下阳光光柱：沿视线 6 步指数抖动采样 shadowtex1，叠加波面汇聚光束调制，由后继 TAA 免费降噪。
+// 极简水下阳光光柱：沿视线 8 步指数抖动采样 shadowtex1，叠加波面汇聚光束调制，由后继 TAA 免费降噪。
 vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradiance, float maxDist) {
     float envLight = waterUwEnvLight();
     float rainFade = 1.0 - 0.85 * rainStrength;
@@ -76,7 +90,7 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
     float tMax = min(maxDist, WATER_UW_GODRAYS_MAX_DIST);
     float ratio = tMax / tMin;
     float dither = temporalBayer64(gl_FragCoord.xy);
-    vec2 camMod24 = mod(cameraPosition.xz, 24.0);
+    vec2 camMod36 = mod(cameraPosition.xz, 36.0);
     float tAnim = frameTimeCounter * 0.7;
 
     float scatterSum = 0.0;
@@ -95,16 +109,17 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
             lit = textureLod(shadowtex1, vec3(sp.xy, sp.z - 0.0002), 0.0);
         }
         if (lit > 0.0) {
-            // 沿折射光束叠加低频波面汇聚光条，使开阔海域也呈现流动丁达尔光束
-            vec2 shaftPos = mod(relWorld.xz + camMod24 - (relWorld.y + cameraPosition.y) * refractSlope, 24.0);
-            float w0 = sin(dot(shaftPos, vec2(1.0,  2.0) * (TAU / 12.0)) - tAnim);
-            float w1 = cos(dot(shaftPos, vec2(2.0, -1.0) * (TAU / 12.0)) - tAnim * 0.72);
-            float shaft = smoothstep(0.22, 0.90, 0.5 + 0.5 * w0 * w1);
-            scatterSum += mix(0.35, 1.35, shaft) * dt * exp(-t * WATER_UW_GODRAYS_EXTINCT);
+            // 沿折射光束叠加宽尺度波面汇聚光条与宏观束群调制，使开阔海域也呈现鲜明流动丁达尔光束
+            vec2 shaftPos = mod(relWorld.xz + camMod36 - (relWorld.y + cameraPosition.y) * refractSlope, 36.0);
+            float w0 = sin(dot(shaftPos, vec2(1.0,  2.0) * (TAU / 18.0)) - tAnim);
+            float w1 = cos(dot(shaftPos, vec2(2.0, -1.0) * (TAU / 18.0)) - tAnim * 0.72);
+            float wMacro = 0.5 + 0.5 * sin(dot(shaftPos, vec2(1.0, -1.0) * (TAU / 36.0)) + tAnim * 0.38);
+            float shaft = smoothstep(0.32, 0.88, 0.5 + 0.5 * w0 * w1) * mix(0.45, 1.0, wMacro);
+            scatterSum += mix(0.15, 1.85, shaft) * dt * exp(-t * WATER_UW_GODRAYS_EXTINCT);
         }
     }
 
-    vec3 beamTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.45) * vec3(0.26, 0.85, 0.96);
+    vec3 beamTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.45) * vec3(0.32, 0.90, 1.00);
     return beamTint * (scatterSum * phase * WATER_UW_GODRAYS_STRENGTH * rainFade * envLight);
 }
 #endif
@@ -115,7 +130,7 @@ void applyUnderwaterFog(inout vec3 color, vec3 viewPos, bool skyPixel,
     float dist = skyPixel ? 1e6 : length(viewPos); // 天空像素按满雾处理
     vec3 viewDirW = normalize(viewToWorldDirection(viewPos));
     vec3 fogLit = waterUnderwaterFogColor(viewDirW, lightDirWorld, directIrradiance, skyAmbient);
-    color *= exp(-WATER_UW_ABSORPTION * dist);
+    color *= exp(-waterUwAbsorption() * dist);
     color = mix(color, fogLit, 1.0 - exp(-dist / WATER_UW_VISIBILITY));
 #if defined(WATER_UW_GODRAYS) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
     color += waterUnderwaterGodrays(viewDirW, lightDirWorld, directIrradiance, dist);

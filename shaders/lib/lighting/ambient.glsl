@@ -53,10 +53,9 @@ void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, ou
 
     // 雨天去饱和并柔化水平冷暖方向差
     if (rainStrength > 0.0) {
-        vec3 rainTint = vec3(0.90, 0.95, 1.05);
-        skyUp   = mix(skyUp,   vec3(dot(skyUp,   vec3(0.3333))) * rainTint, rainStrength);
-        skySun  = mix(skySun,  vec3(dot(skySun,  vec3(0.3333))) * rainTint, rainStrength);
-        skyAnti = mix(skyAnti, vec3(dot(skyAnti, vec3(0.3333))) * rainTint, rainStrength);
+        skyUp   = mix(skyUp,   vec3(dot(skyUp,   vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
+        skySun  = mix(skySun,  vec3(dot(skySun,  vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
+        skyAnti = mix(skyAnti, vec3(dot(skyAnti, vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
         float overcast = rainStrength * 0.7;
         skySun  = mix(skySun,  skyUp * 0.82, overcast);
         skyAnti = mix(skyAnti, skyUp * 0.78, overcast);
@@ -79,6 +78,16 @@ vec3 frameDirectIrradiance(float sunHeight, float moonHeight) {
     float nightFactor = clamp(moonHeight * TIME_NIGHT_RAMP, 0.0, 1.0);
     return (noonFactor * SOLAR_IRRADIANCE + nightFactor * MOON_IRRADIANCE)
          * (1.0 - 0.75 * rainStrength);
+}
+
+// 地表环境光中的阳光间接反弹项（按光源高度平滑缩放，雨天随直射衰减，无直射维度剔除）
+vec3 surfaceSunAmbientBounce(vec3 lightDirWorld, vec3 directIrradiance, vec3 directTransmittance) {
+#ifndef DIM_NO_DIRECT_LIGHT
+    float elev = 0.15 + 0.85 * clamp(lightDirWorld.y, 0.0, 1.0);
+    return directIrradiance * directTransmittance * (SURFACE_AMBIENT_SUN_BOUNCE * elev);
+#else
+    return vec3(0.0);
+#endif
 }
 
 // 计算观察者地平线几何 (cosBeta, beta, zenithHorizon)
@@ -111,7 +120,11 @@ vec3 underwaterSurfaceColorScale(float lmSky) {
     if (isEyeInWater == 1) {
         float skyLight = clamp(lmSky, 0.0, 1.0);
         float absorption = (1.0 - skyLight * skyLight) * WATER_UW_SURFACE_ABSORPTION;
-        return exp(-WATER_UW_ABSORPTION * absorption) * WATER_UW_SURFACE_BRIGHTNESS;
+        vec3 uwAbs = WATER_UW_ABSORPTION;
+        if (rainStrength > 0.0) {
+            uwAbs = mix(uwAbs, vec3(dot(uwAbs, vec3(0.3333))), WATER_RAIN_DESAT * 0.65 * rainStrength);
+        }
+        return exp(-uwAbs * absorption) * WATER_UW_SURFACE_BRIGHTNESS;
     }
 #endif
     return vec3(1.0);
@@ -169,8 +182,9 @@ vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPo
 #endif
 
     float hemisphere = 0.6 + 0.4 * clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 sunBounce = surfaceSunAmbientBounce(lightDirWorld, directIrradiance, directTransmittance);
     vec3 irradiance = directTerm
-                    + skyAmbient * (lmPow4.y * hemisphere)
+                    + (skyAmbient + sunBounce) * (lmPow4.y * hemisphere)
                     + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)
                     + MIN_AMBIENT;
     return (albedoLinear / PI) * irradiance * underwaterSurfaceColorScale(lm.y);
