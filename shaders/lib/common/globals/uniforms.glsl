@@ -4,20 +4,30 @@
 
 // ---- 材质与噪声纹理 ----
 uniform sampler2D tex;      // 几何基础贴图
-uniform sampler2D noisetex; // 引擎程序化噪声纹理（水焦散 / 湿滑 / 晃动）
+uniform sampler2D noisetex; // 外部 512x512 无缝 4 通道噪声纹理（云 / 水波 / 湿滑 / 植物晃动）
 uniform sampler2D normals;  // labPBR 切线空间法线贴图（不翻 Y）
 uniform sampler2D specular; // labPBR 高光贴图（r=光滑度, g=F0, b=孔隙/SSS, a=自发光）
 
 // ---- 渲染缓冲（gbuffers 阶段仅可经 gaux1~4 采样 colortex4~7）----
 uniform sampler2D colortex1; // Bloom 金字塔图集 + 右侧云形状场槽位
-uniform sampler2D colortex2; // 外部 4 通道云噪声纹理（deferred / composite 只读）
-#ifdef COLORTEX3_IS_3D
-uniform sampler3D colortex3; // deferred 阶段复用为 3D 水焦散纹理（不占用额外槽位，与 composite 2D TAA 历史隔离）
+uniform sampler2D colortex2; // deferred/composite 只读绑定：512x512 无缝 4 通道卷云噪声（R=柔绒卷云与羽丝, G=紧致鱼鳞细胞侵蚀场, BA=无散度旋度流场）
+#ifdef CAUSTICS_3D_ON_COLORTEX3
+uniform sampler3D colortex3; // deferred 阶段只读绑定为 3D 水焦散纹理（不改动 TAA 历史显存）
+#define CAUSTICS_3D_SAMPLER colortex3
 #else
 uniform sampler2D colortex3; // TAA 历史缓冲（rgb=上帧Reinhard压缩域, a=上帧线性深度）
 #endif
+#ifdef OPENDRT_LUT
+uniform sampler3D colortex4;
+#else
 uniform sampler2D colortex4; // gbuffer（打包 albedo + specular）；deferred_init 后覆写为曝光归一化背景快照
+#endif
+#ifdef CAUSTICS_3D_ON_COLORTEX5
+uniform sampler3D colortex5; // composite 阶段只读绑定为 3D 水焦散纹理（供水下光柱消费）
+#define CAUSTICS_3D_SAMPLER colortex5
+#else
 uniform sampler2D colortex5; // gbuffer（八面体观察空间法线 + 原始 lmcoord）
+#endif
 uniform sampler2D colortex6; // 线性 HDR 主颜色缓冲
 
 uniform sampler2D gaux1; // = colortex4（gbuffers 阶段别名）

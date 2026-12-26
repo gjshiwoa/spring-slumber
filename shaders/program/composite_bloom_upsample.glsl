@@ -70,7 +70,19 @@ void main() {
 
     if (pixel == exposureTexel()) {
         // 自动曝光槽位：单纹素测光平滑，rg 同步保存本帧新曝光与上帧生效曝光供 TAA 重映射
-        outMisc = vec4(adaptedExposurePair(targetExposure(sceneAverageLuminance())), 0.0, 1.0);
+        float target = targetExposure(sceneAverageLuminance());
+#ifndef DIM_NO_ATMOSPHERE
+        // Keep bright sky detail when dark terrain fills most of the metering area.
+        float outdoor = smoothstep(90.0, 220.0, float(eyeBrightnessSmooth.y));
+        float daylight = smoothstep(0.0, 0.005, dawnPhase());
+        float exteriorDawn = clearDawnWeight() * outdoor * float(isEyeInWater == 0);
+        float protection = exteriorDawn * daylight;
+        target *= 1.0 - protection * mix(0.10, 0.44, smoothstep(0.08, 0.32, target));
+        // Lift sky-dominated readings around first light. Roll off for dark foregrounds.
+        float firstLight = smoothstep(-0.006, 0.001, dawnPhase()) * (1.0 - smoothstep(0.005, 0.021, dawnPhase()));
+        target *= 1.0 + 1.36 * exteriorDawn * firstLight / (1.0 + 5.0 * target);
+#endif
+        outMisc = vec4(adaptedExposurePair(target), 0.0, 1.0);
     } else if (pixel == PASS_ORDER_MARKER_TEXEL) {
         // 帧末复位 pass 顺序标记，须在透传分支前执行
         outMisc = vec4(0.0);

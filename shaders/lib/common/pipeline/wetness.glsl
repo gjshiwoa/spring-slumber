@@ -6,11 +6,10 @@
 
 #ifdef WET_SURFACE
 
-// 双 octave 世界坐标水坑噪声，约 [0, 1]
+// 单次采样 noisetex.rg 合成双尺度世界坐标水坑噪声（R ~10.5 格 + G ~3.8 格），约 [0, 1]
 float wetnessPuddleNoise(vec2 worldXz) {
-    vec2 p = worldXz * WET_NOISE_SCALE;
-    return textureLod(noisetex, p, 0.0).r * (2.0 / 3.0)
-         + textureLod(noisetex, p * WET_NOISE_OCTAVE2_SCALE + vec2(0.37), 0.0).r * (1.0 / 3.0);
+    vec2 rg = textureLod(noisetex, worldXz * WET_NOISE_SCALE, 0.0).rg;
+    return rg.r * (2.0 / 3.0) + rg.g * (1.0 / 3.0);
 }
 
 // 门控拆分为独立函数，便于调用方在重建世界坐标与采样噪声前早退

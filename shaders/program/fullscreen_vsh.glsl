@@ -31,6 +31,9 @@ flat out vec3 vDirectTransmittance;
 flat out vec3 vCloudTransmittance;
 flat out vec4 vCloudFieldUvRect;
 #endif
+#ifdef FULLSCREEN_WATER_WAVES
+flat out vec4 vWaveCapCS;
+#endif
 flat out vec3 vSkyAmbient;
 flat out vec3 vSkyAmbientSun;
 flat out vec3 vSkyAmbientAnti;
@@ -92,6 +95,15 @@ void main() {
     float skyLutValid;
     skyAmbientDirectional(vSkyAmbient, vSkyAmbientSun, vSkyAmbientAnti, skyLutValid);
     vSkyLutValid = skyLutValid;
+#if defined(FULLSCREEN_SURFACE_LIGHT) && !defined(DIM_NO_DIRECT_LIGHT)
+    float dawn = clearDawnWeight() * smoothstep(0.0, 0.015, vSunHeight);
+    vDirectTransmittance = surfaceDawnTransmission(vDirectTransmittance, dawn);
+    vSkyAmbientSun = dawnSideLight(vSkyAmbientSun, vSkyAmbient, dawn);
+    vSkyAmbientAnti = dawnSideLight(vSkyAmbientAnti, vSkyAmbient, dawn);
+#endif
+#ifdef FULLSCREEN_WATER_WAVES
+    vWaveCapCS = waterWaveCapMorphCS();
+#endif
 }
 
 #endif

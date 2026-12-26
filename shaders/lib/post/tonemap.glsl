@@ -1,78 +1,92 @@
-// Tonemap 算子族（AgX / Filmic / ACES / Hable），统一输出 display-referred linear [0, 1]。
-// 依赖：constants.glsl。
-//
-// MIT License
-//
-// Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch)
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-//
-// AgX parameters sourced from Troy Sobotka's AgX OCIO config:
-//   https://github.com/sobotka/AgX
+// Tonemap 算子族（AgX / Filmic / ACES / Hable / OpenDRT），统一输出 display-referred linear [0, 1]。
+// 依赖：constants.glsl、utils/color.glsl。
 #ifndef LIB_TONEMAP_GLSL
 #define LIB_TONEMAP_GLSL
 
-const mat3 AgXInsetMatrix = mat3(
-    0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-    0.0784335999999992, 0.878468636469772, 0.0784336,
-    0.0792237451477643, 0.0791661274605434, 0.879142973793104
+// Blender 4.0 Rec.2020 工作空间 AgX Inset / Outset 矩阵。
+const mat3 AGX_INSET_MATRIX = mat3(
+    0.856627153315983,  0.137318972929847,  0.11189821299995,
+    0.0951212405381588, 0.761241990602591,  0.0767994186031903,
+    0.0482516061458583, 0.101439036467562,  0.811302368396859
 );
 
-const mat3 AgXOutsetMatrix = mat3(
-    1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-    -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-    -0.0990297440797205, -0.0989611768448433, 1.15107367264116
+// Rec.2020 版 outset 刻意不是 inset 的逆，用于保留色相旋转并仅恢复部分纯度。
+const mat3 AGX_OUTSET_MATRIX = mat3(
+    1.1271005818144368,   -0.1413297634984383,  -0.14132976349843826,
+    -0.11060664309660323,  1.157823702216272,   -0.11060664309660294,
+    -0.016493938717834573, -0.016493938717834257, 1.2519364065950405
 );
 
-// AgX 默认对比度曲线的 6 阶多项式近似。
-vec3 agxDefaultContrastApprox6(vec3 x) {
-    vec3 x2 = x * x;
-    vec3 x4 = x2 * x2;
-
-    return + 15.5     * x4 * x2
-           - 40.14    * x4 * x
-           + 31.96    * x4
-           - 6.868    * x2 * x
-           + 0.4298   * x2
-           + 0.1191   * x
-           - 0.00232;
+// 求出让曲线从原点以 slope 出发、并经过 (extentX, extentY) 的纵向缩放。
+float agxCurveScale(float extentX, float extentY, float slope, float power) {
+    float ratio = extentY / (slope * extentX);
+    return extentY / pow(1.0 - pow(ratio, power), 1.0 / power);
 }
 
-// AgX 色调映射，直接输出 display-referred sRGB 近似域（免除最终输出再做 pow(2.2) + pow(1/2.2) 往返）。
-vec3 agxSrgb(vec3 color) {
-    color = max(color, 0.0);
-    color += exp2(min_ev); // 抬高黑位避免 log2(0)
-    color *= AGX_ADDITIVE;
-    color = AgXInsetMatrix * color;
+// AgX 参数化 S 对比度曲线（Blender 4.0 风格）。
+vec3 agxContrastCurve(vec3 normalizedLogColor) {
+    float pivotX = -AGX_MIN_EV / (AGX_MAX_EV - AGX_MIN_EV);
+    float pivotY = pow(AGX_MID_GRAY, 1.0 / AGX_CURVE_GAMMA);
 
-    color = clamp(log2(color), min_ev, max_ev);
-    color = (color - min_ev) / (max_ev - min_ev);
+    // 支点斜率必须大于两端割线斜率，否则缩放分母会小于零并产生 NaN。
+    float minSlope = max(pivotY / pivotX, (1.0 - pivotY) / (1.0 - pivotX));
+    float slope = max(AGX_CONTRAST_SLOPE, minSlope + 0.01);
 
-    color = agxDefaultContrastApprox6(color);
+    float toeScale = agxCurveScale(pivotX, pivotY, slope, AGX_TOE_POWER);
+    float shoulderScale = agxCurveScale(1.0 - pivotX, 1.0 - pivotY, slope, AGX_SHOULDER_POWER);
 
-    color = AgXOutsetMatrix * color;
-    return max(color, 0.0);
+    vec3 offset = normalizedLogColor - pivotX;
+    bvec3 isShoulder = greaterThanEqual(offset, vec3(0.0));
+    vec3 scale = mix(vec3(toeScale), vec3(shoulderScale), isShoulder);
+    vec3 power = mix(vec3(AGX_TOE_POWER), vec3(AGX_SHOULDER_POWER), isShoulder);
+
+    vec3 linearDelta = abs(offset) * slope;
+    vec3 curvedOffset = linearDelta / pow(1.0 + pow(linearDelta / scale, power), 1.0 / power);
+    return pivotY + mix(-curvedOffset, curvedOffset, isShoulder);
 }
 
-// AgX 色调映射，输出线性显示参考值（保持 applyTonemap 线性域约定）。
+#if TONEMAP == 0 && AGX_LOOK == 1 && !defined(DIM_NO_ATMOSPHERE)
+// Work in the existing AgX inset HSV space before the outset matrix.
+// Keep the neutral axis and black/white endpoints fixed.
+vec3 agxDawnLook(vec3 hsv, float strength) {
+    float v = hsv.z;
+    float mid = 4.0 * v * (1.0 - v);
+    float warm = 1.0 - smoothstep(0.025, 0.105, abs(hsv.x - 0.055));
+    float gold = warm * smoothstep(0.02, 0.24, hsv.y) * smoothstep(0.04, 0.52, v);
+    hsv.x = mix(hsv.x, 0.108, 0.31 * gold * strength);
+    hsv.y += strength * hsv.y * (1.0 - hsv.y) * (0.09 + 0.16 * mid + 0.20 * gold);
+    hsv.z += strength * mid * (0.023 * (v - 0.32) - 0.032 * gold);
+    return hsv;
+}
+#endif
+
+// AgX 色调映射（Rec.2020 工作空间 + 参数化对比度曲线 + Blender 4.0 HSV 色相恢复 + 线性 outset）。
 vec3 agx(vec3 color) {
-    return pow(agxSrgb(color), vec3(2.2));
+    vec3 rec2020Color = REC709_TO_REC2020 * (max(color, 0.0) * AGX_EXPOSURE);
+    vec3 insetColor = AGX_INSET_MATRIX * rec2020Color;
+
+    float minEvAbs = log2(AGX_MID_GRAY) + AGX_MIN_EV;
+    float maxEvAbs = log2(AGX_MID_GRAY) + AGX_MAX_EV;
+    // 先钳位下界再取 log2，避免 log2(0)。
+    vec3 logColor = clamp(log2(max(insetColor, 1.0e-10)), minEvAbs, maxEvAbs);
+    vec3 normalizedLogColor = (logColor - minEvAbs) / (maxEvAbs - minEvAbs);
+
+    vec3 curvedColor = agxContrastCurve(normalizedLogColor);
+    // 曲线按纯 2.4 幂次标定，先解回线性并混合色相，再乘线性 outset 并转回 Rec.709。
+    vec3 linearInsetColor = pow(max(curvedColor, 0.0), vec3(AGX_CURVE_GAMMA));
+
+    vec3 preFormHsv = rgbToHsv(insetColor);
+    vec3 postFormHsv = rgbToHsv(linearInsetColor);
+    float hueDelta = fract(postFormHsv.x - preFormHsv.x + 0.5) - 0.5;
+    postFormHsv.x = fract(preFormHsv.x + hueDelta * AGX_POST_HUE_MIX);
+#if TONEMAP == 0 && AGX_LOOK == 1 && !defined(DIM_NO_ATMOSPHERE)
+    float dawn = clearDawnWeight();
+    if (dawn > 0.0) postFormHsv = agxDawnLook(postFormHsv, dawn);
+#endif
+    linearInsetColor = hsvToRgb(postFormHsv);
+
+    vec3 linearRec2020Color = AGX_OUTSET_MATRIX * linearInsetColor;
+    return clamp(REC2020_TO_REC709 * linearRec2020Color, 0.0, 1.0);
 }
 
 // ACES RRT+ODT 多项式拟合（Stephen Hill）。
@@ -126,7 +140,7 @@ vec3 Filmic(vec3 x) {
     return (X * (6.2 * X + 0.5)) / (X * (6.2 * X + 1.7) + 0.06);
 }
 
-// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable）。
+// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable, 4 = OpenDRT）。
 // 出入口均钳非负，防止前置滤镜负通道或 ACES 暗部微弱负过冲破坏后续 gamma。
 vec3 applyTonemap(vec3 color) {
     color = max(color, 0.0);
@@ -136,6 +150,26 @@ vec3 applyTonemap(vec3 color) {
     return max(ACES(color), 0.0);
 #elif TONEMAP == 3
     return max(Hable(color), 0.0);
+#elif TONEMAP == 4
+    // OpenDRT v1.1.0 by Jed Smith. Match the bake shaper and texel centers.
+    vec3 uvw = min(log2(1.0 + 64.0 * color) / 13.0, vec3(1.0));
+    vec3 encoded = textureLod(colortex4, (63.0 * uvw + 0.5) / 64.0, 0.0).rgb;
+    vec3 display = encoded * encoded;
+#ifndef DIM_NO_ATMOSPHERE
+    // Restore a little purity where the SDR shoulder lifts the blue channel
+    // of bright amber light. Neutral highlights and pale cloud tops pass through.
+    float phase = sunAngle > 0.5 ? sunAngle - 1.0 : sunAngle;
+    float dawn = smoothstep(-0.006, 0.001, phase) * (1.0 - smoothstep(0.005, 0.021, phase))
+               * (1.0 - rainStrength);
+    vec2 ratio = color.gb / max(color.r, 1e-5);
+    float amber = (1.0 - smoothstep(0.005, 0.14, ratio.y))
+                * (1.0 - smoothstep(0.15, 0.49, ratio.x)) * smoothstep(0.0, 0.028, ratio.x);
+    float recover = dawn * amber * smoothstep(0.46, 0.87, display.r)
+                  * (1.0 - smoothstep(0.34, 0.66, display.g));
+    display.r += (1.0 - display.r) * 0.85 * recover;
+    display.b *= 1.0 - 0.96 * recover;
+#endif
+    return display;
 #else
     return agx(color);
 #endif

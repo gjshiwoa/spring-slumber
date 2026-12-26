@@ -2,7 +2,6 @@
 // 依赖 depthtex1、colortex5 压平后法线与露天光照门控；WET_SURFACE 关闭或非雨天时直接透传。
 // 输出写回 colortex6，所有早退均透传写出而非 discard，维持缓冲翻转语义。
 
-#define COLORTEX3_IS_3D
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/utils/color.glsl"
 #include "/lib/common/globals/uniforms.glsl"
@@ -20,7 +19,6 @@
 #include "/program/fullscreen_vsh.glsl"
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
-#include "/lib/atmosphere/fog.glsl"
 #include "/lib/common/pipeline/wetness.glsl"
 #include "/lib/water/fog.glsl"
 #include "/lib/water/ssr.glsl"
@@ -104,16 +102,16 @@ void main() {
     vec2 hitUv;
     float ssrConfidence;
     float hitDepth;
+    vec3 hitViewPos;
     // 沿表面法线推离起点并执行屏幕空间光线步进
     bool ssrHit = waterSSR(viewPos, mat3(gbufferModelView) * reflDirW, distWorld,
                            mat3(gbufferModelView) * normalWorld, vJitter,
-                           hitUv, ssrConfidence, hitDepth);
+                           hitUv, ssrConfidence, hitDepth, hitViewPos);
     vec3 reflColor = vec3(0.0);
     if (ssrHit) {
-        // 从写入前的 colortex6 采样命中色，并按折线总长施加反射命中段雾
+        // 从写入前的 colortex6 采样命中色，直接复用 SSR 重建的 hitViewPos 施加反射命中段雾
         reflColor = textureLod(colortex6, hitUv, 0.0).rgb;
-        vec3 hitViewPos = waterSsrViewPosition(hitUv, hitDepth, vJitter);
-        waterReflectionHitFog(reflColor, viewPos, relWorld.y + cameraPosition.y, hitViewPos,
+        waterReflectionHitFog(reflColor, viewPos, distWorld, relWorld.y + cameraPosition.y, hitViewPos,
                               lm, vSunDirection, vMoonDirection, vLightDirection, vHorizon,
                               vSkyLutValid > 0.5, vDirectIrradiance * vDirectTransmittance * skyGate, vSkyAmbient);
     }

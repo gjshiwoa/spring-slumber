@@ -316,20 +316,57 @@ vec3 skyAmbientField(float observerRadius, vec3 lightWorld,
 }
 
 // 日出晴空渐变权重（处理 sunAngle 跨过 1 -> 0 的周期回绕）
+float dawnPhase() {
+    return sunAngle > 0.5 ? sunAngle - 1.0 : sunAngle;
+}
+
 float clearDawnWeight() {
-    float phase = sunAngle > 0.5 ? sunAngle - 1.0 : sunAngle;
-    return smoothstep(-0.014, 0.0, phase) * (1.0 - smoothstep(0.012, 0.038, phase))
+    float phase = dawnPhase();
+    return smoothstep(-0.014, 0.0, phase) * (1.0 - smoothstep(0.018, 0.050, phase))
          * (1.0 - rainStrength) * SKY_DAWN_STRENGTH;
 }
 
-// 晨昏低仰角太阳光的三段色相微调与日出清晓调色（仅太阳分支生效，保持亮度近似守恒）
-vec3 applyTwilightArtGrade(vec3 radiance, float elevY, float mu, float sunY, bool isSolar) {
-    if (!isSolar || SKY_TWILIGHT_ART_STRENGTH <= 0.0)
+// Keep low sunlight warm without transferring the solar disk's red cast to surfaces.
+vec3 surfaceDawnTransmission(vec3 transmission, float dawn) {
+    float energy = dot(transmission, vec3(0.2126, 0.7152, 0.0722));
+    vec3 sunlight = energy * vec3(1.88, 0.76, 0.15);
+    return mix(transmission, sunlight * 0.45, dawn * 0.86);
+}
+
+// Use diffuse skylight to soften the warm horizon contribution on vertical faces.
+vec3 dawnSideLight(vec3 side, vec3 sky, float dawn) {
+    float energy = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    vec3 fill = mix(sky, energy * vec3(0.88, 1.01, 1.22), 0.74);
+    return mix(side, fill * 1.15, dawn * 0.59);
+}
+
+// Horizontal distance from the solar vertical, in squared chord units.
+// The opening widens with elevation but fades before the daylight transition.
+float dawnFan(float y, float sunY, float mu) {
+    float h = y - sunY;
+    float lateral2 = max(2.0 * (1.0 - mu) - h * h, 0.0);
+    float width = 0.019 + 1.38 * max(h, 0.0);
+    float opening = exp2(-1.25 * lateral2 / (width * width));
+    return opening * (2.0 - opening) * smoothstep(-0.022, 0.006, h)
+         * smoothstep(-0.032, 0.002, sunY)
+         * (1.0 - smoothstep(0.015, 0.20, h))
+         * (1.0 - smoothstep(0.025, 0.105, sunY));
+}
+
+// 晨昏低仰角太阳光的三段色相微调与日出清晓调色
+vec3 applyTwilightArtGrade(vec3 radiance, float elevY, float mu, float sunY, bool isSolar, vec3 airlight) {
+    if (!isSolar)
         return radiance;
     float twilight = smoothstep(-0.08, 0.01, sunY) * (1.0 - smoothstep(0.06, 0.24, sunY))
                    * SKY_TWILIGHT_ART_STRENGTH;
-    if (twilight <= 0.0)
+    float dawn = clearDawnWeight();
+    float phase = dawnPhase();
+    float morning = smoothstep(-0.014, 0.0, phase)
+                  * (1.0 - smoothstep(0.045, 0.085, phase))
+                  * (1.0 - rainStrength) * SKY_DAWN_STRENGTH;
+    if (twilight <= 0.0 && morning <= 0.0)
         return radiance;
+    twilight *= 1.0 - morning;
 
     float elev = clamp(elevY, 0.0, 1.0);
     float sunSide = clamp(mu * 0.5 + 0.5, 0.0, 1.0);
@@ -352,23 +389,42 @@ vec3 applyTwilightArtGrade(vec3 radiance, float elevY, float mu, float sunY, boo
     float scale = lumBefore / max(lumAfter, 1e-6);
     graded *= mix(1.0, scale, 0.75);
 
-    float dawn = clearDawnWeight();
-    if (dawn <= 0.0) return graded;
+    if (morning <= 0.0) return graded;
 
-    // 日出清晓调色：按原散射亮度引入色度，保留暗区归零特性
-    float warm = smoothstep(0.60, 0.995, mu);
-    float glow = 1.0 / (1.0 + 110.0 * max(1.0 - mu, 0.0));
-    float blush = smoothstep(0.005, 0.17, elev);
-    float blue = smoothstep(0.12, 0.47, elev);
-    vec3 low = mix(SKY_DAWN_PEARL, SKY_DAWN_GOLD, warm);
-    low = mix(low, SKY_DAWN_CORE, glow);
-    vec3 mid = mix(SKY_DAWN_PEARL, SKY_DAWN_ROSE, warm);
-    float valley = smoothstep(0.0, 0.24, -elevY);
-    vec3 palette = mix(mix(low, mid, max(blush, valley)), SKY_DAWN_BLUE, blue);
-    float gain = 1.0 + (1.35 * glow - 0.18 * (1.0 - warm)) * (1.0 - blue);
-    gain *= 1.0 - 0.30 * valley;
-    float amount = mix(0.80, 0.65, blue);
-    return mix(graded, mix(graded, lumBefore * palette, amount) * gain, dawn);
+    // Use the same angular response for sky and finite-distance airlight.
+    // Preserve the extinction integral: zero length paths must remain black.
+    float separation = max(1.0 - mu, 0.0);
+    float forward = 1.0 / (1.0 + 16.0 * separation);
+    float east = smoothstep(0.32, 1.0, mu);
+    float lift = smoothstep(0.045, 0.20, sunY);
+    float lowSun = 1.0 - smoothstep(0.03, 0.12, sunY);
+    float air = dot(airlight, vec3(0.2126, 0.7152, 0.0722));
+
+    // One continuous sky-to-haze transition. Use path extinction near the
+    // tangent instead of amplifying the sharp forward-scattering peak there.
+    float clear = smoothstep(-0.055, 0.31, elevY);
+    float horizonGlow = smoothstep(-0.15, 0.19, elevY) * (0.30 * east + 0.70 * forward);
+    // Low sun: warm grey at the waterline, pale gold through the upper clouds.
+    float sunrise = lowSun * east;
+    vec3 slate = mix(SKY_DAWN_SLATE, vec3(0.80, 0.78, 0.80), sunrise);
+    vec3 haze = mix(slate, vec3(1.54, 0.95, 0.52), horizonGlow);
+    haze *= air * mix(1.28 + 1.36 * horizonGlow, 0.98, sunrise);
+    float warmth = east * exp2(-2.8 * elev) + 0.28 * forward;
+    float pearl = 1.0 - smoothstep(0.29, 0.51, elev);
+    vec3 tintSky = mix(vec3(0.58, 0.99, 1.62), vec3(1.66, 0.94, 0.43), min(warmth, 1.0));
+    tintSky = mix(tintSky, mix(vec3(0.75, 1.06, 1.28), vec3(1.95, 1.36, 0.72), pearl), sunrise);
+    vec3 upper = mix(radiance, lumBefore * tintSky, 0.92) * (0.77 + 0.37 * east + 0.44 * forward);
+    vec3 result = mix(haze, upper, clear);
+    float glow = exp2(-5.0 * elev) * smoothstep(-0.04, 0.16, elevY);
+    result += air * vec3(8.4, 2.34, 0.18) * glow * (0.65 * east + 1.54 * forward) * lowSun;
+
+    float rise = smoothstep(0.002, 0.085, elevY - sunY);
+    vec3 flare = mix(vec3(16.0, 0.25, 0.002), vec3(22.0, 4.0, 0.015), rise);
+    result = mix(result, air * flare * 2.1, dawnFan(elevY, sunY, mu));
+    float gold = morning * lift * forward;
+    graded = mix(graded, lumBefore * vec3(1.19, 1.01, 0.70), 0.50 * gold);
+    graded = mix(graded, lumBefore * vec3(0.89, 1.00, 1.12) * 0.68, morning * (1.0 - clear));
+    return mix(graded, result, dawn);
 }
 
 // 单次 + 多次散射天光（未乘 SKY_BRIGHTNESS），并施加晨昏调色
@@ -383,7 +439,8 @@ vec3 atmosphericRadiance(vec3 origin, vec3 direction, vec3 phaseDirection, vec3 
     float msDirWeight = 1.0 + SKY_MS_DIR_BIAS * mu;
     vec3 radiance = single + viewCapture * ambientField * (SKY_MS_STRENGTH * msDirWeight);
     // 太阳辐照度远大于月亮，用 irradiance.r > 1.0 仅对太阳半区启用晨昏调色
-    return applyTwilightArtGrade(radiance, phaseDirection.y, mu, lightDirection.y, irradiance.r > 1.0);
+    return applyTwilightArtGrade(radiance, phaseDirection.y, mu, lightDirection.y, irradiance.r > 1.0,
+                                 ambientField * (1.0 - viewTransmittance));
 }
 
 // 雨天天空去饱和与压暗（线性算子，保证 sky-view LUT 与 aerial 无穷档一致）

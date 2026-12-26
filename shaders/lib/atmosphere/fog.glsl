@@ -6,15 +6,15 @@
 #ifdef BOUNDARY_FOG
 
 #ifndef FOG_UNIFIED_COLOR
-// 天顶角淡出曲线（天空、几何与镜面反射共用，地平线满雾、抬头散去）
+// 几何远端仍需在地平线上完全融入天空。
 float boundaryFogZenithFactor(float viewY) {
     float top = mix(BOUNDARY_FOG_ZENITH, SKY_DAWN_FOG_ZENITH, clearDawnWeight());
     return 1.0 - smoothstep(0.0, top, viewY);
 }
 
-// 边界雾色：仰角钳制到观察者地平线切线（-horizon.x），上半球统一地平线辉光、下半球沿 LUT 曲线衰减
+// 晴晨按实际视线读回天空雾色。
 vec3 boundaryFogColor(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
-    dirWorld.y = min(dirWorld.y, -horizon.x);
+    dirWorld.y = fogElevation(dirWorld.y, horizon);
     return getSkyColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
 }
 
@@ -22,7 +22,7 @@ vec3 boundaryFogColor(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 h
 float applySkyBoundaryFog(inout vec3 color, vec3 dirWorld,
                           vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     if (isEyeInWater != 0) return 0.0;
-    float zenithFactor = boundaryFogZenithFactor(dirWorld.y);
+    float zenithFactor = skyBoundaryWeight(dirWorld.y, BOUNDARY_FOG_ZENITH);
     float fogFactor = zenithFactor * zenithFactor;
     if (fogFactor <= 0.0) return 0.0;
 

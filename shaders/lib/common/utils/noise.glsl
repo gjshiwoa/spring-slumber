@@ -23,9 +23,14 @@ float temporalBayer64(vec2 pixelPos) {
     return fract(bayer64(pixelPos) + float(frameCounter % 64) * GOLDEN_RATIO);
 }
 
-// Interleaved Gradient Noise，单帧高频分布，用于末级 8-bit 去色带
+// Interleaved Gradient Noise，单帧高频分布，用于末级 8-bit 去色带与体积光蓝噪抖动
 float interleavedGradientNoise(vec2 pixelPos) {
     return fract(52.9829189 * fract(dot(pixelPos, vec2(0.06711056, 0.00583715))));
+}
+
+// 256 帧黄金比例 R1 低差异时域 IGN 蓝噪：单帧无 2x2 格点谐波，多帧以最小间隔均匀覆盖 [0, 1) 全区间
+float temporalIGN(vec2 pixelPos) {
+    return fract(interleavedGradientNoise(pixelPos) + float(frameCounter & 255) * GOLDEN_RATIO);
 }
 
 // 对称三角分布 [-1, 1] 屏幕抖动（TPDF），消除 sRGB 量化环

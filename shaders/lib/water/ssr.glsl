@@ -78,14 +78,13 @@ float waterSsrHitConfidence(float rayDepthW, float bandLoZ, float bandHiZ, float
     return 1.0 - smoothstep(WATER_SSR_CONFIDENCE_START, 1.0, residual);
 }
 
-// 方向一致性信任：检查起点到重建碰撞点的方向与步进方向夹角，过滤深度跳变伪命中。
-float waterSsrDirectionTrust(vec3 origin, vec3 dir, vec2 hitPx, float sceneZ, vec2 jitterUv) {
+// 方向一致性信任：利用已重建的命中点观察空间坐标检查射线方向夹角，过滤深度跳变伪命中。
+float waterSsrDirectionTrust(vec3 origin, vec3 dir, vec3 hitView) {
 #ifndef WATER_SSR_DIR_TRUST
     return 1.0;
 #else
-    vec3 hitView = waterSsrViewPosition(hitPx / vec2(viewWidth, viewHeight), sceneZ, jitterUv);
     vec3 toHit = hitView - origin;
-    float dirDot = dot(toHit / max(length(toHit), 1e-4), dir);
+    float dirDot = dot(toHit * inversesqrt(max(dot(toHit, toHit), 1e-8)), dir);
     return smoothstep(WATER_SSR_DIR_MIN_DOT, 1.0, dirDot);
 #endif
 }
@@ -134,12 +133,13 @@ float waterSsrRefine(vec3 sa, vec3 seg, float lo, float hi, float hiDepth,
     return hi;
 }
 
-// 沿反射方向对 depthtex1 做全屏屏幕空间渐进步进，命中返回 buffer UV、置信度与深度。
+// 沿反射方向对 depthtex1 做全屏屏幕空间渐进步进，命中返回 buffer UV、置信度、深度与复用命中点观察坐标。
 bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalView, vec2 jitterUv,
-              out vec2 hitBufUv, out float hitConfidence, out float hitDepth) {
+              out vec2 hitBufUv, out float hitConfidence, out float hitDepth, out vec3 hitViewPos) {
     hitBufUv = vec2(0.0);
     hitConfidence = 0.0;
     hitDepth = 1.0;
+    hitViewPos = vec3(0.0);
     vec3 dir = reflDirView;
     // 沿几何面法线向反射射线所在一侧推离起点（水上推向空气、水下 TIR 推向水内），避免自相交。
     float pushSign = dot(dir, faceNormalView) < 0.0 ? -1.0 : 1.0;
@@ -209,10 +209,12 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
     if (rayPixLen < 1e-5) return false;
     float pixelsPerStep = min(limitPx.x, limitPx.y) / WATER_SSR_SHORT_EDGE_STEPS;
 #ifdef WATER_SSR_ADAPTIVE_STRIDE
-    // 高入射角适当放宽步距。
+    // 高入射角与中远距开阔海面平滑放宽步距（近岸 18m 内保持 1.0x 精细步长）
     float incidence = clamp(abs(dot(viewPos, faceNormalView)) / max(distWorld, 1e-5), 0.0, 1.0);
     float strideWeight = smoothstep(WATER_SSR_STRIDE_ANGLE_LOW, WATER_SSR_STRIDE_ANGLE_HIGH, incidence);
-    pixelsPerStep *= 1.0 + WATER_SSR_STRIDE_MAX_EXTRA * strideWeight;
+    float distStride = WATER_SSR_DIST_STRIDE_EXTRA
+                     * smoothstep(WATER_SSR_DIST_STRIDE_START, WATER_SSR_DIST_STRIDE_END, distWorld);
+    pixelsPerStep *= 1.0 + WATER_SSR_STRIDE_MAX_EXTRA * strideWeight + distStride;
 #endif
     float curStep = min(pixelsPerStep / rayPixLen, 1.0) * WATER_SSR_INITIAL_STEP_SCALE;
 #ifdef WATER_SSR_SHORT_SEGMENT_SAMPLES
@@ -306,7 +308,7 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
 
     if (!hasCandidate) return false;
 
-    // 统一单路径二分精修与深度/方向验证（消除双份内联膨胀，降低寄存器压力）。
+    // 统一单路径二分精修与深度/方向验证，并将重建后的 hitViewPos 直接透出给调用方复用。
     float sceneZHit;
     float alphaRefined = waterSsrRefine(saPx, segPx, candLo, candHi, candHiDepth,
                                         jitterUv, maxPixel, projC, projD, sceneZHit);
@@ -315,25 +317,30 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
                                                       saPx.z + segPx.z * candLo,
                                                       saPx.z + segPx.z * candHi,
                                                       sceneZHit, projC, projD);
-    if (candidateConfidence > 0.0 && !isFirstStep)
-        candidateConfidence *= waterSsrDirectionTrust(origin, dir, spHit.xy, sceneZHit, jitterUv);
     if (candidateConfidence <= 0.0) return false;
 
-    hitConfidence = candidateConfidence;
-    hitDepth = sceneZHit;
-    ivec2 hitDepthPixel = clamp(ivec2(spHit.xy), ivec2(0), maxPixel);
     hitBufUv = clamp(spHit.xy, vec2(0.0), limitPx) / viewSize;
-    // 屏幕四边柔和淡出（按有效渲染子区域归一化，兼容 TAAU / SR），消除倒影出屏硬切断。
+    // 屏幕四边柔和淡出（按有效渲染子区域归一化，兼容 TAAU / SR），先淡出早退免无效位置重建。
     vec2 hitRegionUv = hitBufUv / max(limit, vec2(1e-4));
     vec2 edgeDist = min(hitRegionUv, vec2(1.0) - hitRegionUv);
     float edgeFade = smoothstep(0.0, WATER_SSR_EDGE_FADE_X, edgeDist.x)
                    * smoothstep(0.0, WATER_SSR_EDGE_FADE_Y, edgeDist.y);
-    hitConfidence *= edgeFade;
-    if (hitConfidence <= 0.0) return false;
-    // 防止 UV 缩放舍入跨像素边界，仅在跨纹素时补采深度。
+    candidateConfidence *= edgeFade;
+    if (candidateConfidence <= 0.0) return false;
+
+    // 防止 UV 缩放舍入跨像素边界，仅在跨纹素时补采深度，随后仅做一次 3D 命中位置重建。
+    ivec2 hitDepthPixel = clamp(ivec2(spHit.xy), ivec2(0), maxPixel);
     ivec2 returnedPixel = clamp(ivec2(hitBufUv * viewSize), ivec2(0), maxPixel);
-    if (any(notEqual(returnedPixel, hitDepthPixel)))
-        hitDepth = waterSsrDepth(hitBufUv * viewSize, jitterUv, maxPixel, projC, projD);
+    hitDepth = any(notEqual(returnedPixel, hitDepthPixel))
+             ? waterSsrDepth(hitBufUv * viewSize, jitterUv, maxPixel, projC, projD)
+             : sceneZHit;
+    hitViewPos = waterSsrViewPosition(hitBufUv, hitDepth, jitterUv);
+    if (!isFirstStep) {
+        candidateConfidence *= waterSsrDirectionTrust(origin, dir, hitViewPos);
+        if (candidateConfidence <= 0.0) return false;
+    }
+
+    hitConfidence = candidateConfidence;
     return true;
 }
 

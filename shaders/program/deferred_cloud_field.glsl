@@ -1,7 +1,6 @@
 // 延迟预处理 pass（deferred）：生成 128x128 低频 2D 云形状场（colortex1，仅 CLOUDS_2D），
 // 并同步将 colortex7 的 pass 顺序标记置 1 且透传左下角杂项簇（免除 deferred1 全屏读写 colortex7）。
 
-#define COLORTEX3_IS_3D
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/pipeline/varying_io.glsl"
 #include "/lib/common/globals/uniforms.glsl"

@@ -7,7 +7,8 @@
 vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
                              vec3 sunDirection, vec3 moonDirection, vec3 lightDirection,
                              vec3 horizon, float skyLutValid, vec3 directIrradiance, vec3 directTransmittance,
-                             vec3 skyAmbient, float snapshotDecodeScale) {
+                             vec3 skyAmbient, float snapshotDecodeScale,
+                             vec4 capMorphCS) {
     ivec2 pixel = ivec2(bufferPx);
     vec4 detail = texelFetch(colortex17, pixel, 0);
     // 跳过清屏与无效深度
@@ -31,7 +32,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
         vec3 normalW = normalize(mat3(vxModelViewInv) * decodeOctahedral(detail.rg));
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
             lightDirection, horizon, skyLutValid, directIrradiance, directTransmittance, skyAmbient,
-            snapshotDecodeScale, jitterUv, normalW);
+            snapshotDecodeScale, jitterUv, normalW, capMorphCS);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);
         color = mix(color, lit, texcolor.a);

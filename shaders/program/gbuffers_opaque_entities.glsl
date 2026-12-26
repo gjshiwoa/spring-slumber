@@ -110,11 +110,17 @@ void main() {
     float lutValid;
     vSkyAmbient = skyAmbientColor(lutValid);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    vDirectIrradiance = frameDirectIrradiance(sin(sunAngle * TAU),
+    float sunHeight = sin(sunAngle * TAU);
+    vDirectIrradiance = frameDirectIrradiance(sunHeight,
                                               normalize(viewToWorldDirection(moonPosition)).y);
     vDirectTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + max(cameraPosition.y, 1.0),
                                                     vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
 
+#ifndef DIM_NO_DIRECT_LIGHT
+    float dawn = clearDawnWeight() * smoothstep(0.0, 0.015, sunHeight);
+    vDirectTransmittance = surfaceDawnTransmission(vDirectTransmittance, dawn);
+    vSkyAmbient = dawnSideLight(vSkyAmbient, vSkyAmbient, dawn);
+#endif
     vAfterDeferred = isAfterDeferred() ? 1.0 : 0.0;
 }
 

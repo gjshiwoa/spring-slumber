@@ -3,10 +3,16 @@
 // SR 超分启用时编译剔除 RCAS 以避免双重锐化。
 
 #include "/lib/common/globals/constants.glsl"
+#if TONEMAP == 4
+#define OPENDRT_LUT
+#endif
 #include "/lib/common/globals/uniforms.glsl"
 #include "/lib/common/utils/filters.glsl"
 #include "/lib/common/utils/color.glsl"
 #include "/lib/post/bloom.glsl"
+#if TONEMAP == 0 && AGX_LOOK == 1 && !defined(DIM_NO_ATMOSPHERE)
+#include "/lib/atmosphere/atmosphere.glsl"
+#endif
 #include "/lib/post/tonemap.glsl"
 #include "/lib/post/exposure.glsl"
 #include "/lib/common/utils/space.glsl"
@@ -83,12 +89,8 @@ void main() {
     color = mix(vec3(COLOR_CONTRAST_PIVOT), color, COLOR_CONTRAST);
     color = mix(vec3(rgbToLuma(color)), color, COLOR_SATURATION);
 
-    // Tonemap + sRGB 转换（AgX 直出 sRGB 域免 pow 往返），施加 1-LSB 三角分布抖动以消除 8-bit 量化色带
-#if TONEMAP == 0
-    vec3 srgb = agxSrgb(color);
-#else
+    // Tonemap + sRGB 转换，施加 1-LSB 三角分布抖动以消除 8-bit 量化色带
     vec3 srgb = linearToSrgb(applyTonemap(color));
-#endif
     srgb = clamp(srgb + triangularDither(gl_FragCoord.xy) / 255.0, 0.0, 1.0);
     outColor = vec4(srgb, 1.0);
 }

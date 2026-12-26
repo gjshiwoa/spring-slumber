@@ -16,23 +16,25 @@ vec2 plantWavingParams(float blockId, float texCoordT, float midTexCoordT) {
     return vec2(0.0);
 }
 
-// 世界空间风场偏移：慢摆 + 阵风带调制的快摆，三分量独立相位
+// 世界空间风场偏移：慢摆 + 阵风带调制的快摆，消费 noisetex 无缝多尺度通道（空间连续、三分量去相关）
 vec3 plantWavingField(vec3 worldPos, float amplitude, float yWeight) {
     float t = frameTimeCounter;
-    float noiseRes = float(textureSize(noisetex, 0).x);
+    float invScale = 1.0 / WAVING_NOISE_SCALE;
 
-    float noiseRcp = 1.0 / (WAVING_NOISE_SCALE * noiseRes);
+    // 两次错角多尺度采样：R/A 提供低频慢摆相位，G 提供高频率独立快摆相位（避开定向 B 通道）
+    vec4 nSlow = textureLod(noisetex, worldPos.xz * (WAVING_SLOW_SCALE * invScale), 0.0);
+    vec4 nFast = textureLod(noisetex, (WAVING_FAST_ROT * worldPos.xz) * (WAVING_FAST_SCALE * invScale) + vec2(0.37, 0.71), 0.0);
 
-    vec3 rand0 = texture(noisetex, worldPos.xz * (noiseRcp * 0.25)).rgb;
+    vec3 rand0 = vec3(nSlow.r, nFast.r, nSlow.a);
     vec3 slow = 0.01 * sin((0.33 * WAVING_RATE * t + rand0) * TAU);
 
-    vec3 rand1 = texture(noisetex, (worldPos.xz + vec2(693.4271)) * noiseRcp).rgb;
+    vec3 rand1 = vec3(nFast.g, nSlow.g, nFast.g + nFast.r);
     vec3 fast = 0.05 * sin((WAVING_RATE * t + rand1) * TAU);
 
     vec2 gustCoord = WAVING_GUST_ROT * worldPos.xz;
     gustCoord = vec2(gustCoord.x * 3.0 + t * WAVING_GUST_SPEED, gustCoord.y);
-    vec3 gust = texture(noisetex, gustCoord * (noiseRcp * (1.0 / 64.0))).rgb;
-    fast *= remapSaturate(gust.g, 0.33 * (1.0 - rainStrength), 1.0, 0.2 * rainStrength, 1.0);
+    float gust = textureLod(noisetex, gustCoord * (WAVING_GUST_SCALE * invScale), 0.0).g;
+    fast *= remapSaturate(gust, 0.33 * (1.0 - rainStrength), 1.0, 0.2 * rainStrength, 1.0);
 
     vec3 offset = slow + fast;
     offset.y *= yWeight;

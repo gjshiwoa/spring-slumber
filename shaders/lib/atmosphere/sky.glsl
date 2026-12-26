@@ -40,9 +40,13 @@ float lutParamToTexelCenter(float p, float resolution) {
 }
 
 // 世界方向 -> LUT 天顶参数 v（0=天顶、0.5=地平线、1=天底），向地平线加密
+// 采用 3 阶多项式快速 acos 近似（最大误差 < 6.8e-5 rad，远小于 100 纹素 LUT 间距），显著降低指令与 XU 压力
 float skyViewLutZenithParam(vec3 dirWorld, vec3 horizon) {
     float vzc = clamp(dirWorld.y, -1.0, 1.0);
-    float vzcAngle = acos(vzc);
+    float ax = abs(vzc);
+    float fastAcos = sqrt(max(1.0 - ax, 0.0))
+                   * (1.5707288 + ax * (-0.2121144 + ax * (0.0742610 - 0.0187293 * ax)));
+    float vzcAngle = vzc >= 0.0 ? fastAcos : (PI - fastAcos);
     if (vzc >= -horizon.x) {
         float t = 1.0 - vzcAngle / horizon.z;
         return (1.0 - sqrt(clamp(t, 0.0, 1.0))) * 0.5;
@@ -52,17 +56,13 @@ float skyViewLutZenithParam(vec3 dirWorld, vec3 horizon) {
     }
 }
 
-// 世界方向 -> LUT 方位参数 a（sqrt 向光源侧加密）；接近正天顶时平滑退化防方位翻转跳变
+// 世界方向 -> LUT 方位参数 a（sqrt 向光源侧加密）；inversesqrt 合并归一化免除双除法，近天顶平滑退化
 float skyViewLutAzimuthParam(vec3 dirWorld, vec3 lightWorld) {
-    float vzc = clamp(dirWorld.y, -1.0, 1.0);
-    float vzSin = sqrt(max(1.0 - vzc * vzc, 0.0));
-    float szCos = clamp(lightWorld.y, -1.0, 1.0);
-    float szSin = sqrt(max(1.0 - szCos * szCos, 0.0));
-    vec2 viewHoriz = vzSin > 1e-4 ? dirWorld.xz / vzSin : vec2(1.0, 0.0);
-    vec2 lightHoriz = szSin > 1e-4 ? lightWorld.xz / szSin : vec2(1.0, 0.0);
-    float validAzim = smoothstep(1e-4, 1e-2, min(vzSin, szSin));
-    float lvCos = dot(viewHoriz, lightHoriz) * validAzim;
-    return sqrt(clamp((1.0 - lvCos) * 0.5, 0.0, 1.0));
+    float vLenSq = dot(dirWorld.xz, dirWorld.xz);
+    float lLenSq = dot(lightWorld.xz, lightWorld.xz);
+    float validAzim = smoothstep(1e-8, 1e-4, min(vLenSq, lLenSq));
+    float lvCos = dot(dirWorld.xz, lightWorld.xz) * inversesqrt(max(vLenSq * lLenSq, 1e-12)) * validAzim;
+    return sqrt(clamp(0.5 - 0.5 * lvCos, 0.0, 1.0));
 }
 
 // 半区双线性采样（显式 LOD 0）
@@ -103,6 +103,16 @@ vec3 getSkyColorWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 h
     return color;
 }
 
+// At dawn the LUT already contains grazing haze. Keep the actual elevation
+// for distant geometry and avoid projecting a second band onto the sky.
+float fogElevation(float y, vec3 horizon) {
+    return mix(min(y, -horizon.x), y, clearDawnWeight());
+}
+
+float skyBoundaryWeight(float y, float top) {
+    return (1.0 - smoothstep(0.0, top, y)) * (1.0 - clearDawnWeight());
+}
+
 // 主天空 + 地平线边界雾复用采样：仅查一次 gaux4 尺寸并复用日/月方位角参数，免除边界雾二次求值
 vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon,
                            bool lutValid, bool needHorizon, out vec3 outHorizonColor) {
@@ -136,12 +146,14 @@ vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, v
 
     outHorizonColor = vec3(0.0);
     if (needHorizon) {
-        float fogZenith = dirWorld.y >= -horizon.x ? 0.5 : zenithParam;
+        float fogY = fogElevation(dirWorld.y, horizon);
+        float fogZenith = fogY == dirWorld.y ? zenithParam
+                        : (fogY == -horizon.x ? 0.5 : skyViewLutZenithParam(vec3(0.0, fogY, 0.0), horizon));
         if (lutValid) {
             if (hasSun)  outHorizonColor += sampleSkyViewLutHalf(sunRect,  vec2(sunAzim,  fogZenith));
             if (hasMoon) outHorizonColor += sampleSkyViewLutHalf(moonRect, vec2(moonAzim, fogZenith));
         } else {
-            outHorizonColor = fallbackSkyColor(vec3(dirWorld.x, min(dirWorld.y, -horizon.x), dirWorld.z), sunDirWorld);
+            outHorizonColor = fallbackSkyColor(vec3(dirWorld.x, fogY, dirWorld.z), sunDirWorld);
         }
         if (airglowScale > 0.0) outHorizonColor += SKY_AIRGLOW_HORIZON * airglowScale;
     }
@@ -173,7 +185,8 @@ vec4 sampleCloudSkybox(vec3 dirWorld) {
 #endif
 
 // 解析太阳盘与窄前向 Mie 日晕（1 - cos 域度量角距，地平线以下由行星求交裁切）
-vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld) {
+vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld, out vec3 halo) {
+    halo = vec3(0.0);
     if (sunDirWorld.y <= SKY_LIGHT_MIN_HEIGHT)
         return vec3(0.0);
 
@@ -186,6 +199,7 @@ vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld) {
         return vec3(0.0);
 
     float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
+    float dawn = clearDawnWeight();
     float zView = max(dirWorld.y, 0.0);
     vec3 tauV = opticalDepthToSpace(r, zView);
     vec3 result = vec3(0.0);
@@ -203,19 +217,23 @@ vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld) {
         scatter.r = energyIntegralRatio(tauS.r, tauV.r);
         scatter.g = energyIntegralRatio(tauS.g, tauV.g);
         scatter.b = energyIntegralRatio(tauS.b, tauV.b);
-        result += SOLAR_IRRADIANCE * (MIE_SCATTERING_COEFFICIENTS * (mieAm * deltaPhase)) * scatter
+        halo = SOLAR_IRRADIANCE * (MIE_SCATTERING_COEFFICIENTS * (mieAm * deltaPhase)) * scatter
                 * (SKY_BRIGHTNESS * edgeFade * horFade * (1.0 - SUN_HALO_RAIN_FADE * rainStrength));
+        // Match the narrow Mie peak to the LUT near sunrise, including its horizon fade.
+        float haloEnergy = dot(halo, vec3(0.2126, 0.7152, 0.0722));
+        float lift = smoothstep(-0.005, 0.045, dirWorld.y);
+        halo = mix(halo, SKY_DAWN_AMBER * haloEnergy * (0.04 + 0.18 * lift), dawn);
     }
 
     // 太阳盘本体：低仰角按仰角压暗防自动曝光下 Bloom 过曝
     float edgeOuter = 1.0 - cos(SUN_DISK_RADIUS + SUN_DISK_SOFTEN);
     if (d <= edgeOuter && planetHitDistance(r, dirWorld.y) >= 1e29) {
         float edgeInner = 1.0 - cos(SUN_DISK_RADIUS);
-        float disk = 1.0 - smoothstep(edgeInner, edgeOuter, d);
+        float disk = 1.0 - smoothstep(edgeInner, edgeOuter, d * (1.0 + 1.45 * dawn));
         vec3 transmittance = exp(-(dirWorld.y >= 0.0 ? tauV : opticalDepthToSpace(r, dirWorld.y))
                                  * DIRECT_TRANSMITTANCE_TAU_SCALE);
         float elevRamp = smoothstep(0.0, 0.32, max(dirWorld.y, 0.0));
-        float horizonDim = 0.025 + 0.975 * (elevRamp * elevRamp);
+        float horizonDim = (0.025 + 0.975 * (elevRamp * elevRamp)) * (1.0 - 0.965 * dawn);
         result += SOLAR_IRRADIANCE * transmittance * (SUN_DISK_BRIGHTNESS * horizonDim * disk)
                 * (1.0 - SUN_DISK_RAIN_FADE * rainStrength);
     }
@@ -224,7 +242,9 @@ vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld) {
 
 // 视图系方向太阳盘包装
 vec3 getSunDisk(vec3 dirView, vec3 sunDirWorld) {
-    return getSunDiskWorld(normalize(viewToWorldDirection(dirView)), sunDirWorld);
+    vec3 halo;
+    vec3 disk = getSunDiskWorld(normalize(viewToWorldDirection(dirView)), sunDirWorld, halo);
+    return disk + halo;
 }
 
 #ifdef MOON_DISK

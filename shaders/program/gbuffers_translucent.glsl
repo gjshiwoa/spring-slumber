@@ -16,7 +16,6 @@
 #include "/lib/atmosphere/atmosphere.glsl"
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
-#include "/lib/atmosphere/fog.glsl"
 #include "/lib/lighting/ambient.glsl"
 // 水面前向着色模块（按依赖顺序引入）
 #include "/lib/water/waves.glsl"
@@ -37,10 +36,9 @@ flat VARYING vec3 vDirectIrradiance;
 flat VARYING vec3 vDirectTransmittance;
 flat VARYING vec3 vSkyAmbient;
 flat VARYING vec3 vHorizon;
-flat VARYING float vSkyLutValid;
-flat VARYING float vBgDecodeScale; // 背景快照解码系数（与 deferred_init 曝光槽位配对）
-flat VARYING float vAfterDeferred;
-flat VARYING float vIsWater;       // block.8 水体判定（0/1）
+// 打包标量标记降低插值属性加载：x=skyLutValid, y=bgDecodeScale, z=afterDeferred, w=isWater
+flat VARYING vec4 vWaterFlags;
+flat VARYING vec4 vWaveCapCS;    // 顶点预计算 2 级毛细风纹演化相位 (cos0, sin0, cos1, sin1)
 
 // ================================ FRAGMENT ================================
 #ifdef STAGE_FRAGMENT
@@ -49,23 +47,24 @@ flat VARYING float vIsWater;       // block.8 水体判定（0/1）
 layout(location = 0) out vec4 outColor; // colortex6
 
 void main() {
-    // 导数与水面几何面法线须在 discard 和分支前计算
+    // 导数须在 discard 和分支前计算；法线叉乘与旋转下沉至水面分支免玻璃白算
     vec2 duv1 = dFdx(vTexCoord);
     vec2 duv2 = dFdy(vTexCoord);
     vec3 waterDpdx = dFdx(vViewPos);
     vec3 waterDpdy = dFdy(vViewPos);
-    vec3 waterFaceNormalW = viewToWorldDirection(normalize(cross(waterDpdx, waterDpdy)));
 
     if (outsideRenderRegion()) discard;
 
-    if (vAfterDeferred > 0.5) {
+    if (vWaterFlags.z > 0.5) {
         vec2 lm = remapLightmap(vLmcoord);
-        if (vIsWater > 0.5) {
+        if (vWaterFlags.w > 0.5) {
             // 水面：免采图集（雾基色取顶点水色），着色器内完成合成并以 alpha=1 覆写
+            vec3 waterFaceNormalW = viewToWorldDirection(normalize(cross(waterDpdx, waterDpdy)));
             vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
                                                 vSunDirection, vMoonDirection, vLightDirection, vHorizon,
-                                                vSkyLutValid, vDirectIrradiance, vDirectTransmittance,
-                                                vSkyAmbient, vBgDecodeScale, vJitter, waterFaceNormalW);
+                                                vWaterFlags.x, vDirectIrradiance, vDirectTransmittance,
+                                                vSkyAmbient, vWaterFlags.y, vJitter, waterFaceNormalW,
+                                                vWaveCapCS);
             outColor = vec4(composited, 1.0);
         } else {
             // 玻璃等其余半透明：轻量前向光照，直通 alpha 交硬件混合
@@ -107,15 +106,16 @@ void main() {
 
     float lutValid;
     vSkyAmbient = skyAmbientColor(lutValid);
-    vSkyLutValid = lutValid;
 
     // 背景快照解码系数：与 deferred_init 编码端读取同一曝光槽位
     float bgExposure = texelFetch(gaux4, EXPOSURE_TEXEL, 0).r;
     bgExposure = (bgExposure > 1e-4 && bgExposure < 1e4) ? bgExposure : 1.0;
-    vBgDecodeScale = WATER_BG_SNAPSHOT_HEADROOM / bgExposure;
+    float bgDecodeScale = WATER_BG_SNAPSHOT_HEADROOM / bgExposure;
 
-    vAfterDeferred = isAfterDeferred() ? 1.0 : 0.0;
-    vIsWater = mc_Entity.x == BLOCK_WATER ? 1.0 : 0.0;
+    vWaterFlags = vec4(lutValid, bgDecodeScale,
+                       isAfterDeferred() ? 1.0 : 0.0,
+                       mc_Entity.x == BLOCK_WATER ? 1.0 : 0.0);
+    vWaveCapCS = waterWaveCapMorphCS();
 }
 
 #endif

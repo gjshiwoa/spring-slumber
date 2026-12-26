@@ -4,7 +4,8 @@
 // SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV）。
 
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
-#define COLORTEX3_IS_3D
+#define FULLSCREEN_SURFACE_LIGHT
+#define CAUSTICS_3D_ON_COLORTEX3
 
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"
@@ -109,7 +110,7 @@ void main() {
         float skyFogFactor = 0.0;
 #ifdef BOUNDARY_FOG
         if (isEyeInWater == 0) {
-            float zenithFactor = boundaryFogZenithFactor(skyDirWorld.y);
+            float zenithFactor = skyBoundaryWeight(skyDirWorld.y, BOUNDARY_FOG_ZENITH);
             skyFogFactor = zenithFactor * zenithFactor;
         }
 #endif
@@ -118,7 +119,9 @@ void main() {
                                              vSkyLutValid > 0.5, skyFogFactor > 0.0, horizonFogColor);
 
         // 先对天空与云施加边界雾，再按真实云不透明度叠加天体，避免日晕被雾抹除
-        vec3 celestial = getSunDiskWorld(skyDirWorld, vSunDirection);
+        vec3 sunHalo;
+        vec3 sunDisk = getSunDiskWorld(skyDirWorld, vSunDirection, sunHalo);
+        vec3 celestial = vec3(0.0);
 #ifdef MOON_DISK
         celestial += getMoonDiskWorld(skyDirWorld, vMoonDirection);
 #endif
@@ -139,7 +142,13 @@ void main() {
         if (skyFogFactor > 0.0) {
             color = mix(color, horizonFogColor, skyFogFactor);
         }
-        // 使用真实云不透明度遮挡天体（不乘 1 - skyFogFactor），确保厚云完全遮日
+        // 高亮盘面随光学厚度快速衰减，散射日晕可穿过薄云。
+        float trans = 1.0 - cloudAlpha;
+        float haloVis = trans * trans;
+        float diskVis = haloVis * haloVis;
+        diskVis *= diskVis;
+        diskVis *= diskVis;
+        color += sunDisk * diskVis + sunHalo * haloVis;
         float celestialVis = 1.0 - smoothstep(0.08, 0.50, cloudAlpha);
         celestialVis *= celestialVis;
         celestialVis *= celestialVis;

@@ -1,7 +1,7 @@
-// 双尺度 3D 光学水焦散采样（deferred_init 片段阶段专用，复用 colortex3 作为 sampler3D）：
+// 双尺度 3D 光学水焦散采样（deferred_init 片段阶段专用，使用 CAUSTICS_3D_SAMPLER 绑定的 sampler3D）：
 // 256x256x32 R8 宽频域共动光学光子映射 3D 纹理，宏观大涌层 + 错角错速微观毛细层干涉叠加，
 // 塑造宽光弧与细亮丝分叉的丰富粗细层次；顺风连续 UV 平移保证原生满帧丝滑推进，Z 轴负责低速色散形变。
-// 依赖：constants.glsl、uniforms.glsl（须定义 COLORTEX3_IS_3D，仅片段阶段）
+// 依赖：constants.glsl、uniforms.glsl（须定义 CAUSTICS_3D_ON_COLORTEX3/5 以提供 CAUSTICS_3D_SAMPLER，仅片段阶段）
 #ifndef LIB_LIGHTING_CAUSTICS_GLSL
 #define LIB_LIGHTING_CAUSTICS_GLSL
 
@@ -48,10 +48,10 @@ vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
     float dispScale = CAUSTICS_DISPERSION * focusIn * depthFade * distFade;
     vec2 dispUv = sunHorizDir * dispScale;
 
-    float sR = textureLod(colortex3, vec3(uvMacro + dispUv, zMacro), 0.0).r;
-    float sG = textureLod(colortex3, vec3(uvMacro,          zMacro), 0.0).r;
-    float sB = textureLod(colortex3, vec3(uvMacro - dispUv, zMacro), 0.0).r;
-    float sFine = textureLod(colortex3, vec3(uvFine, zFine), 0.0).r;
+    float sR = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro + dispUv, zMacro), 0.0).r;
+    float sG = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro,          zMacro), 0.0).r;
+    float sB = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro - dispUv, zMacro), 0.0).r;
+    float sFine = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvFine, zFine), 0.0).r;
 
     // 解码 R8 sqrt 压缩曲线；远距平滑收敛细纹防闪烁，仅保留宏观大涌光弧
     vec3 macroI = vec3(sR, sG, sB);

@@ -4,3 +4,6 @@
 !/LICENSE
 !/README.md
 !/.gitignore
+!/tools/
+/tools/*
+!/tools/bake_opendrt.py

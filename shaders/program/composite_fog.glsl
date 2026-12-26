@@ -2,6 +2,7 @@
 // 依赖 depthtex0 重建全几何表面位置，统一覆盖不透明与前向半透明像素。
 // 三雾全关或末地时透传写回 colortex6（不可 discard），并在输出端钳制负 RGB。
 
+#define CAUSTICS_3D_ON_COLORTEX5
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"
 #include "/lib/common/utils/packing.glsl"

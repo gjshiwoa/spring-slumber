@@ -57,27 +57,38 @@ vec4 aerialLutFetch(vec2 param, int slice) {
     return textureLod(gaux4, rectOrigin + localUv * rectSize, 0.0);
 }
 
-// 按世界方向与等效距离 tEff 采样 aerial LUT；档 0 以下线性归零，档 2 以上按 1 - S2/t 向无穷档收尾
+// 按世界方向与等效距离 tEff 采样 aerial LUT；统一单次参数计算与双档插值，静态 textureLod 从 6 条减至 3 条
 vec4 sampleAerialLut(vec3 dirWorld, float tEff, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon) {
     vec3 anchorLight = sunDirWorld.y > SKY_LIGHT_MIN_HEIGHT ? sunDirWorld : moonDirWorld;
     vec2 param = vec2(skyViewLutAzimuthParam(dirWorld, anchorLight),
                       skyViewLutZenithParam(dirWorld, horizon));
+    vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
+    vec2 localUv = vec2(lutParamToTexelCenter(param.x, float(AERIAL_LUT_W)),
+                        lutParamToTexelCenter(param.y, float(AERIAL_LUT_H)));
+    vec2 rectSize = vec2(float(AERIAL_LUT_W), float(AERIAL_LUT_H)) * texel;
+    float baseU = float(AERIAL_LUT_ORIGIN_X) * texel.x + localUv.x * rectSize.x;
 
     if (tEff < AERIAL_DIST_SLICES[0]) {
-        vec4 s0 = aerialLutFetch(param, 0);
+        vec4 s0 = textureLod(gaux4, vec2(baseU, localUv.y * rectSize.y), 0.0);
         float w = tEff / AERIAL_DIST_SLICES[0];
         return vec4(s0.rgb * w, mix(1.0, s0.a, w));
     }
-    if (tEff >= AERIAL_DIST_SLICES[2]) {
-        float w = clamp(1.0 - AERIAL_DIST_SLICES[2] / tEff, 0.0, 1.0);
-        return mix(aerialLutFetch(param, 2), aerialLutFetch(param, AERIAL_LUT_SLICES - 1), w);
-    }
+
+    int slice0;
+    float w;
     if (tEff < AERIAL_DIST_SLICES[1]) {
-        float w = (tEff - AERIAL_DIST_SLICES[0]) / (AERIAL_DIST_SLICES[1] - AERIAL_DIST_SLICES[0]);
-        return mix(aerialLutFetch(param, 0), aerialLutFetch(param, 1), w);
+        slice0 = 0;
+        w = (tEff - AERIAL_DIST_SLICES[0]) / (AERIAL_DIST_SLICES[1] - AERIAL_DIST_SLICES[0]);
+    } else if (tEff < AERIAL_DIST_SLICES[2]) {
+        slice0 = 1;
+        w = (tEff - AERIAL_DIST_SLICES[1]) / (AERIAL_DIST_SLICES[2] - AERIAL_DIST_SLICES[1]);
+    } else {
+        slice0 = 2;
+        w = clamp(1.0 - AERIAL_DIST_SLICES[2] / tEff, 0.0, 1.0);
     }
-    float w = (tEff - AERIAL_DIST_SLICES[1]) / (AERIAL_DIST_SLICES[2] - AERIAL_DIST_SLICES[1]);
-    return mix(aerialLutFetch(param, 1), aerialLutFetch(param, 2), w);
+    vec4 a = textureLod(gaux4, vec2(baseU, (float(slice0) + localUv.y) * rectSize.y), 0.0);
+    vec4 b = textureLod(gaux4, vec2(baseU, (float(slice0 + 1) + localUv.y) * rectSize.y), 0.0);
+    return mix(a, b, w);
 }
 
 #endif // !FOG_UNIFIED_COLOR
