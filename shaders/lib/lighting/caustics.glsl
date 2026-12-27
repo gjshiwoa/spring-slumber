@@ -59,12 +59,12 @@ vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
     float fineI = mix(1.0, fineRaw, fineMix);
 
     // 双尺度光学干涉合成：宽亮弧与细亮丝自然交错、宽窄暗池层次分明
-    vec3 combined = macroI * (0.42 + 0.62 * fineI) + vec3(0.16 * fineI);
+    vec3 combined = macroI * (0.43 + 0.43 * fineI) + vec3(0.14 * fineI);
 
     // 全程 C^∞ 连续平滑对比曲线（无分段折点硬边）
     float contrastExp = 0.85 + WATER_CAUSTICS_BOOST * 0.30;
     vec3 shaped = pow(combined + vec3(0.08), vec3(contrastExp)) / pow(1.08, contrastExp);
-    vec3 causticPattern = (shaped + vec3(0.12)) / (1.12 + shaped * 0.15);
+    vec3 causticPattern = (shaped + vec3(0.16)) / (0.95 + shaped * 0.21);
     return mix(vec3(1.0), causticPattern, weight);
 }
 

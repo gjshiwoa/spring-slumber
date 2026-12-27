@@ -16,6 +16,7 @@
 #include "/lib/atmosphere/atmosphere.glsl"
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
 #define FULLSCREEN_WATER_WAVES
+#define FULLSCREEN_WATER_CELESTIAL
 #include "/lib/common/pipeline/gbuffer_data.glsl"
 #include "/lib/compat/voxy/scene.glsl"
 #include "/lib/atmosphere/sky.glsl"
@@ -44,6 +45,10 @@ flat in vec3 vMoonDirection;
 flat in vec3 vLightDirection;
 flat in vec3 vDirectIrradiance;
 flat in vec3 vDirectTransmittance;
+#ifndef DIM_NO_ATMOSPHERE
+flat in vec4 vSunDiskTrans;
+flat in vec3 vMoonDiskTrans;
+#endif
 flat in vec3 vSkyAmbient;
 flat in vec3 vHorizon;
 flat in float vExposure;
@@ -54,9 +59,17 @@ flat in vec4 vWaveCapCS;
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
 #ifdef VOXY
+#ifdef DIM_NO_ATMOSPHERE
+    vec4 sunDiskTrans = vec4(0.0);
+    vec3 moonDiskTrans = vec3(0.0);
+#else
+    vec4 sunDiskTrans = vSunDiskTrans;
+    vec3 moonDiskTrans = vMoonDiskTrans;
+#endif
     vec3 color = compositeVoxyTranslucent(texelFetch(colortex6, pixel, 0).rgb,
         gl_FragCoord.xy, vJitter, vSunDirection, vMoonDirection, vLightDirection,
-        vHorizon, vSkyLutValid, vDirectIrradiance, vDirectTransmittance, vSkyAmbient,
+        vHorizon, vSkyLutValid, vDirectIrradiance * vDirectTransmittance,
+        sunDiskTrans, moonDiskTrans, vSkyAmbient,
         WATER_BG_SNAPSHOT_HEADROOM / max(vExposure, 1e-5), vWaveCapCS);
     outColor = vec4(color, 1.0);
     outSnapshot = vec4(clamp(color * vExposure / WATER_BG_SNAPSHOT_HEADROOM, 0.0, 1.0), 1.0);

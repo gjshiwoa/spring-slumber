@@ -6,7 +6,8 @@
 #if defined(VOXY) && defined(STAGE_FRAGMENT)
 vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
                              vec3 sunDirection, vec3 moonDirection, vec3 lightDirection,
-                             vec3 horizon, float skyLutValid, vec3 directIrradiance, vec3 directTransmittance,
+                             vec3 horizon, float skyLutValid, vec3 directLight,
+                             vec4 sunDiskTrans, vec3 moonDiskTrans,
                              vec3 skyAmbient, float snapshotDecodeScale,
                              vec4 capMorphCS) {
     ivec2 pixel = ivec2(bufferPx);
@@ -31,7 +32,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
     if (detail.b < 0.0) {
         vec3 normalW = normalize(mat3(vxModelViewInv) * decodeOctahedral(detail.rg));
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
-            lightDirection, horizon, skyLutValid, directIrradiance, directTransmittance, skyAmbient,
+            lightDirection, horizon, skyLutValid, directLight, sunDiskTrans, moonDiskTrans, skyAmbient,
             snapshotDecodeScale, jitterUv, normalW, capMorphCS);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);

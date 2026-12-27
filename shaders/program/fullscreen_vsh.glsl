@@ -35,6 +35,10 @@ flat out vec3 vCloudSkyAmbient;
 #ifdef FULLSCREEN_WATER_WAVES
 flat out vec4 vWaveCapCS;
 #endif
+#if defined(FULLSCREEN_WATER_CELESTIAL) && !defined(DIM_NO_ATMOSPHERE)
+flat out vec4 vSunDiskTrans;
+flat out vec3 vMoonDiskTrans;
+#endif
 flat out vec3 vSkyAmbient;
 flat out vec3 vSkyAmbientSun;
 flat out vec3 vSkyAmbientAnti;
@@ -78,19 +82,27 @@ void main() {
     vNightFactor = clamp(vMoonHeight * TIME_NIGHT_RAMP, 0.0, 1.0);
     vDirectIrradiance = frameDirectIrradiance(vSunHeight, vMoonHeight);
 
-    // 观察者地平线几何与主光源透射率
+    // 观察者地平线几何与统一直射透射率（与大气天空昼/晨/夜/雨色度同源）
     float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
 #ifdef FULLSCREEN_DIRECT_TRANSMITTANCE
-    // 按相机高度近似表面透射率，并缩放光学深度防止低日角过度偏红
-    vDirectTransmittance = exp(-opticalDepthToSpace(r, vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
+#ifdef DIM_NO_DIRECT_LIGHT
+    vDirectTransmittance = vec3(0.0);
+#else
+    vDirectTransmittance = surfaceDirectTransmittance(r, vLightDirection, vSunDirection);
+#endif
 #endif
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
-    // 云层海拔处主光源透射率（与相机高度解耦）、云形状场矩形与纯大气天光（与云天空盒烘焙同源，防自反馈）
-    vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
+    // 云层海拔处主光源透射率（与云天空盒烘焙同源）、云形状场矩形与纯大气天光（防自反馈）
+    vCloudTransmittance = cloudDirectTransmittance(vLightDirection, vSunDirection);
     vec2 invCloudBuf = 1.0 / vec2(textureSize(colortex1, 0));
     vCloudFieldUvRect = cloudFieldRect() * invCloudBuf.xyxy;
     float cloudLutValid;
     vCloudSkyAmbient = skyAmbientPureColor(cloudLutValid);
+#endif
+#if defined(FULLSCREEN_WATER_CELESTIAL) && !defined(DIM_NO_ATMOSPHERE)
+    // 水面镜中日/月盘与日晕用纯物理透射率（与主天空解耦于地表晨光校色）
+    vSunDiskTrans = celestialSunTransmittance(r, vSunDirection);
+    vMoonDiskTrans = celestialMoonTransmittance(r, vMoonDirection);
 #endif
     vHorizon = observerHorizonGeometry();
 
@@ -99,10 +111,10 @@ void main() {
     skyAmbientDirectional(vSkyAmbient, vSkyAmbientSun, vSkyAmbientAnti, skyLutValid);
     vSkyLutValid = skyLutValid;
 #if defined(FULLSCREEN_SURFACE_LIGHT) && !defined(DIM_NO_DIRECT_LIGHT)
-    float dawn = clearDawnWeight() * smoothstep(0.0, 0.015, vSunHeight);
-    vDirectTransmittance = surfaceDawnTransmission(vDirectTransmittance, dawn);
-    vSkyAmbientSun = dawnSideLight(vSkyAmbientSun, vSkyAmbient, dawn);
-    vSkyAmbientAnti = dawnSideLight(vSkyAmbientAnti, vSkyAmbient, dawn);
+    // 晨昏竖直面侧向补光直接跟随 clearDawnWeight 平滑过渡，消除日出过地平线跳变
+    float sideDawn = clearDawnWeight();
+    vSkyAmbientSun = dawnSideLight(vSkyAmbientSun, vSkyAmbient, sideDawn);
+    vSkyAmbientAnti = dawnSideLight(vSkyAmbientAnti, vSkyAmbient, sideDawn);
 #endif
 #ifdef FULLSCREEN_WATER_WAVES
     vWaveCapCS = waterWaveCapMorphCS();

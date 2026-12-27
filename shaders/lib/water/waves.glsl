@@ -1,5 +1,5 @@
 // 混合风浪湖面高度场与解析世界空间法线（顶点阶段预计算毛细演化相位，片段阶段求值高度与法线）：
-// 5 级非对称顺风涌浪（重力波色散 + 左右波群包络 + 3 级视差骨架）叠加 2 级各向异性噪声毛细风纹（3-tap 解析 C1 梯度），
+// 5 级非对称顺风涌浪（重力波色散 + 左右波群包络 + 3 级视差骨架）叠加 2 级各向异性噪声毛细风纹（双相有限差分），
 // 按方向频率足迹平方域带限，兼顾大风吹皱湖面质感、中远景波纹延续与极远防闪烁，并输出解析斜率能量占比与波峰因子。
 // 依赖：constants.glsl、uniforms.glsl；开启 WAVE_ROUGHNESS_MASK 时另需 utils/space.glsl。
 //
@@ -26,10 +26,10 @@ const int WAVE_PARALLAX_OCTAVES = 3;
 
 const vec2 WAVE_DIRS[WAVE_OCTAVE_COUNT] = vec2[WAVE_OCTAVE_COUNT](
     vec2( 0.5591929, 0.8290376), // 56°（主涌 -2°）
-    vec2( 0.8660254, 0.5000000), // 30°（右涌 -28°）
-    vec2( 0.1045285, 0.9945219), // 84°（左涌 +26°）
-    vec2( 0.7660444, 0.6427876), // 40°（右中涌 -18°）
-    vec2(-0.0174524, 0.9998477)  // 91°（左中涌 +33°）
+    vec2( 0.9271839, 0.3746066), // 22°
+    vec2( 0.2419219, 0.9702957), // 76°
+    vec2( 0.7313537, 0.6819984), // 43°
+    vec2(-0.2923717, 0.9563048)  // 107°
 );
 
 // 非等比角波数 k（rad/m），与 WAVE_FREQUENCY 共同覆盖约 1.2m ~ 9.8m 滚动湖涌。
@@ -47,14 +47,16 @@ const float WAVE_OMEGA[WAVE_OCTAVE_COUNT] = float[WAVE_OCTAVE_COUNT](
     0.6235255, 0.9290597, 1.0912817, 1.6152882, 2.1546053
 );
 
-// 风涌斜率谱权重（总斜率方差 0.6357，与 2 级毛细风纹自然衔接并保持能量守恒）。
+// 降低固定方向短波的权重，细节主要由两层噪声风纹提供。
 const float WAVE_SLOPE_W[WAVE_OCTAVE_COUNT] = float[WAVE_OCTAVE_COUNT](
-    0.27, 0.37, 0.43, 0.41, 0.27
+    0.37, 0.46, 0.40, 0.23, 0.13
 );
 
 // 预计算高度权重比 WAVE_SLOPE_W / k 与导数推挤系数 WAVE_DOMAIN_WARP / k。
 const float WAVE_HEIGHT_W[WAVE_OCTAVE_COUNT] = float[WAVE_OCTAVE_COUNT](
-    0.6136364, 0.5000000, 0.3467742, 0.1971154, 0.0782609
+    WAVE_SLOPE_W[0] / WAVE_K[0], WAVE_SLOPE_W[1] / WAVE_K[1],
+    WAVE_SLOPE_W[2] / WAVE_K[2], WAVE_SLOPE_W[3] / WAVE_K[3],
+    WAVE_SLOPE_W[4] / WAVE_K[4]
 );
 
 const float WAVE_WARP_K[WAVE_OCTAVE_COUNT] = float[WAVE_OCTAVE_COUNT](
@@ -79,14 +81,21 @@ const float WAVE_CAP_FREQ_ALONG[WAVE_CAP_COUNT]        = float[WAVE_CAP_COUNT](1
 const float WAVE_CAP_FREQ_ALONG_FP_SQ[WAVE_CAP_COUNT]  = float[WAVE_CAP_COUNT](0.201063, 1.256641);
 const float WAVE_CAP_FREQ_ACROSS_FP_SQ[WAVE_CAP_COUNT] = float[WAVE_CAP_COUNT](0.032170, 0.201063);
 const float WAVE_CAP_SPEED[WAVE_CAP_COUNT]               = float[WAVE_CAP_COUNT](1.10, 3.35);
-const float WAVE_CAP_SLOPE_W[WAVE_CAP_COUNT]             = float[WAVE_CAP_COUNT](0.40, 0.39);
+const float WAVE_CAP_SLOPE_W[WAVE_CAP_COUNT]             = float[WAVE_CAP_COUNT](0.37, 0.21);
 const vec2  WAVE_CAP_OFFSET[WAVE_CAP_COUNT]              = vec2[WAVE_CAP_COUNT](
     vec2(17.3, 41.9), vec2(83.7, 19.4)
 );
 
 // 等效总斜率能量基准（5 级涌浪 + 2 级毛细风纹按均方根斜率比折算），供远景未解析微表面波光精确守恒。
 const float WAVE_CAP_VAR_WEIGHT  = 1.397398;
-const float WAVE_TOTAL_SLOPE_VAR = 1.071828;
+const float WAVE_TOTAL_SLOPE_VAR =
+    WAVE_SLOPE_W[0] * WAVE_SLOPE_W[0] +
+    WAVE_SLOPE_W[1] * WAVE_SLOPE_W[1] +
+    WAVE_SLOPE_W[2] * WAVE_SLOPE_W[2] +
+    WAVE_SLOPE_W[3] * WAVE_SLOPE_W[3] +
+    WAVE_SLOPE_W[4] * WAVE_SLOPE_W[4] +
+    WAVE_CAP_VAR_WEIGHT *
+    (WAVE_CAP_SLOPE_W[0] * WAVE_CAP_SLOPE_W[0] + WAVE_CAP_SLOPE_W[1] * WAVE_CAP_SLOPE_W[1]);
 
 // 指数波脊 exp(WAVE_SHARPNESS * (sin(phi) - 1.0)) 的 4 阶 FMA 多项式拟合常量（WAVE_SHARPNESS = 1.22，
 // 令 t = 0.5 + 0.5 * sin(phi) ∈ [0, 1]，全区间最大误差 < 0.0005，彻底消除循环内 MUFU.EX2 XU 指令）。
@@ -161,18 +170,18 @@ vec3 waterNoiseHeightGradMorph(vec2 texelPos, vec2 cs) {
 
 #ifdef WAVE_ROUGHNESS_MASK
 // 低频双层柔顺风斑遮罩：直接采样平滑 noisetex.ra（避开高频鱼鳞 B 通道），在平缓区与阵风起皱区之间自然渐变，
-// 返回涌浪幅值倍率（[0.45, 1.12]），并输出毛细风纹倍率 capAmpScale（[0.30, 1.25]）、
+// 返回涌浪幅值倍率（[0.45, 1.12]），并输出毛细风纹倍率 capAmpScale（[0.40, 1.30]）、
 // 大尺度流线扭曲 macroWarp 与左右波群包络 packetEnv。
 float waterWaveRoughnessMask(vec2 pos, out float capAmpScale, out vec2 macroWarp, out vec2 packetEnv) {
     const vec2 windFwd   = vec2(0.5299193, 0.8480481);  // 58° 主风向
     const vec2 windCross = vec2(-0.8480481, 0.5299193);
     vec2 windPos = vec2(dot(pos, windFwd) * 0.72, dot(pos, windCross));
 
-    // noisetex.r（3.67 cyc/tile）按 1/9.65 换算 UV 尺度，与原 ~50m / ~27m 风斑波长对齐
+    // 第二层风斑尺度更小，错开相邻波群。
     const float invTileScale = 1.0 / 9.65;
     float tM = frameTimeCounter * WAVE_SPEED * 0.085;
     vec2 uv0 = (windPos * 0.036 - vec2(tM * 0.85, tM * 0.10)) * invTileScale;
-    vec2 uv1 = (pos * 0.068 - vec2(tM * 0.42, tM * 0.68)) * invTileScale + vec2(0.21, 0.47);
+    vec2 uv1 = (pos * 0.094 - vec2(tM * 0.42, tM * 0.68)) * invTileScale + vec2(0.21, 0.47);
     vec4 m0 = textureLod(noisetex, uv0, 0.0);
     vec4 m1 = textureLod(noisetex, uv1, 0.0);
 
@@ -180,12 +189,14 @@ float waterWaveRoughnessMask(vec2 pos, out float capAmpScale, out vec2 macroWarp
     float roughRaw = mix(m0.r, m1.r, 0.40);
     float calmToGust = remapSaturate(roughRaw, 0.22, 0.78, 0.0, 1.0);
 
-    capAmpScale = mix(0.30, 1.25, calmToGust);
+    capAmpScale = mix(0.40, 1.30, calmToGust);
     const vec2 raMean = vec2(0.476, 0.537);
-    macroWarp = ((m0.ra - raMean) * 3.8 + (m1.ra - raMean) * 1.3) * WAVE_MACRO_WARP;
+    // 复用两次风场采样的 G 通道，让相邻波峰以不同尺度弯折。
+    vec2 bend = vec2(m0.g, m1.g) - 0.56;
+    macroWarp = ((m0.ra - raMean) * 7.2 + (m1.ar - raMean.yx) * 3.6 + bend * 1.35) * WAVE_MACRO_WARP;
     packetEnv = vec2(
-        mix(0.25, 1.40, smoothstep(0.26, 0.74, m0.a)),
-        mix(0.25, 1.40, smoothstep(0.26, 0.74, m1.a))
+        mix(0.23, 1.39, smoothstep(0.26, 0.74, m0.a)),
+        mix(0.23, 1.39, smoothstep(0.26, 0.74, m1.a))
     );
     return mix(0.45, 1.12, calmToGust);
 }
@@ -230,19 +241,20 @@ float waterWaveHeightGradAniso(vec2 worldXz, vec2 packetEnv,
     return 0.5;
 }
 
-// 混合风浪法线：5 级解析风涌 + 2 级各向异性噪声毛细风纹（均按像素足迹带限，免有限差分），
+// 混合风浪法线：5 级解析风涌 + 2 级各向异性噪声毛细风纹（均按像素足迹带限），
 // 复用预计算的前 3 级足迹权重与顶点阶段预计算的毛细演化相位，输出解析斜率能量占比与归一化波峰因子 [0, 1]。
-vec3 waterWaveNormalAniso(vec2 worldXz, float swellAmp, float capAmp,
+vec3 waterWaveNormalAniso(vec2 worldXz, vec2 macroWarp, float swellAmp, float capAmp,
                           vec2 fpAxisPerp, vec2 fpAxisPara, vec2 packetEnv,
                           float fpWCache[WAVE_PARALLAX_OCTAVES],
                           vec4 capMorphCS,
-                          out float resolvedEnergy, out float waveCrest) {
-    vec2 p = worldXz * WAVE_FREQUENCY;
+                          out float resolvedEnergy, out float waveCrest, out vec2 longSlope) {
+    vec2 p = (worldXz + macroWarp) * WAVE_FREQUENCY;
     vec2 scaledPerp = fpAxisPerp * WAVE_FREQUENCY;
     vec2 scaledPara = fpAxisPara * WAVE_FREQUENCY;
     float timeBase = frameTimeCounter * WAVE_SPEED * WAVE_DISPERSION_SPEED;
 
     vec2 swellSlope = vec2(0.0);
+    longSlope = vec2(0.0);
     float resolvedVar = 0.0;
     float crestESum = 0.0;
     float crestWSum = 0.0;
@@ -272,6 +284,7 @@ vec3 waterWaveNormalAniso(vec2 worldXz, float swellAmp, float capAmp,
 
         if (i < WAVE_PARALLAX_OCTAVES) {
             float cW = WAVE_HEIGHT_W[i] * fpW * pkt;
+            longSlope = swellSlope;
             crestESum += e * cW;
             crestWSum += cW;
         }
@@ -279,10 +292,11 @@ vec3 waterWaveNormalAniso(vec2 worldXz, float swellAmp, float capAmp,
         p -= dir * (de * fpW * WAVE_WARP_K[i]);
     }
 
-    // 2. 2 级各向异性噪声毛细风纹（低速顺风漂移 + 原地正交相位自演化，3-tap 硬件双线性精确求导）
+    // 2. 2 级各向异性噪声毛细风纹（低速顺风漂移 + 原地正交相位自演化，双相有限差分）
     vec2 capSlope = vec2(0.0);
     if (capAmp > 1e-4) {
-        vec2 pCap = worldXz * WAVE_FREQUENCY;
+        // 细波只跟随少量大浪偏移，避免整片纹理一起卷曲。
+        vec2 pCap = (worldXz + 0.22 * macroWarp) * WAVE_FREQUENCY;
         float timeCap = frameTimeCounter * WAVE_SPEED * 0.68;
         vec2 capCS[WAVE_CAP_COUNT] = vec2[WAVE_CAP_COUNT](capMorphCS.xy, capMorphCS.zw);
         for (int j = 0; j < WAVE_CAP_COUNT; j++) {
@@ -310,6 +324,7 @@ vec3 waterWaveNormalAniso(vec2 worldXz, float swellAmp, float capAmp,
     resolvedEnergy = clamp(resolvedVar / WAVE_TOTAL_SLOPE_VAR, 0.0, 1.0);
     // 远景高频滤除时对剩余解析涌浪施温和有界能量补偿（近景为 1.0，零解析度时自然归零）
     float farSlopeComp = inversesqrt(mix(1.0, max(resolvedEnergy, WAVE_FAR_SLOPE_COMP_FLOOR), WAVE_FAR_SLOPE_COMP));
+    longSlope *= swellAmp * WAVE_SLOPE_GAIN * farSlopeComp;
     vec2 slope = (swellSlope * swellAmp + capSlope * capAmp) * (WAVE_SLOPE_GAIN * farSlopeComp);
     waveCrest = crestWSum > 1e-4 ? clamp((crestESum / crestWSum - WAVE_EXP_H_MIN) * WAVE_EXP_INV_SPAN, 0.0, 1.0) : 0.5;
     return normalize(vec3(-slope.x, 1.0, -slope.y));

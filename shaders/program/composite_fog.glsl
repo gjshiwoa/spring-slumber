@@ -21,7 +21,6 @@
 #include "/lib/atmosphere/clouds.glsl"
 #include "/lib/water/fog.glsl"
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
-#define FULLSCREEN_SURFACE_LIGHT
 #include "/program/fullscreen_vsh.glsl"
 
 // ================================ FRAGMENT ================================

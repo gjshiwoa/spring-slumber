@@ -67,14 +67,8 @@ vec4 aerialLutTexel(ivec2 localPos, float observerRadius, vec3 horizon,
         transmittance = exp(-tauV);
     }
     vec3 finalScatter = applySkyRainModulation(inscatter * (SKY_BRIGHTNESS * belowDarken), rainStrength);
-    // 与 sky.glsl / fog.glsl 对齐夜空大气气辉，防止无月黑夜空气透视将远山压黑
-    if (sunDirection.y < SKY_AIRGLOW_SUN_MAX) {
-        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirection.y);
-        float elev = clamp(dirLocal.y, 0.0, 1.0);
-        vec3 airglow = mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev));
-        finalScatter += airglow * (nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength)
-                                   * (1.0 - transmittance.g));
-    }
+    // 与 sky.glsl / fog.glsl 共用夜空大气气辉，防止无月黑夜空气透视将远山压黑
+    finalScatter += skyAirglow(dirLocal.y, sunDirection.y) * (1.0 - transmittance.g);
     return vec4(finalScatter, transmittance.g);
 }
 
@@ -114,13 +108,12 @@ vec4 sampleAerialLut(vec3 dirWorld, float tEff, vec3 sunDirWorld, vec3 moonDirWo
 
 #endif // !FOG_UNIFIED_COLOR
 
-// 对几何像素就地施加空气透视（surface * T + S）；水下、LUT 无效或起始门内直接跳过
+// 按已归一化世界方向与距离施加空气透视（供主场景雾与水面 SSR 命中雾共用）
 #ifndef FOG_UNIFIED_COLOR
-void applyAerialPerspective(inout vec3 color, vec3 viewPos,
-                            vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+void applyAerialPerspectiveDist(inout vec3 color, vec3 dirWorld, float distWorld,
+                                vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     if (isEyeInWater != 0 || !lutValid) return;
 
-    float distWorld = length(viewPos);
     // 效果域 C1 起始门，不改变档位映射与无穷远渐近
     float fade = smoothstep(far * AERIAL_FOG_START, far * AERIAL_FOG_END, distWorld);
     if (fade <= 0.0) return;
@@ -128,17 +121,15 @@ void applyAerialPerspective(inout vec3 color, vec3 viewPos,
     // 距离域缩放与雨天加浓（保持无穷远渐近天空色）
     float tEff = distWorld * AERIAL_DIST_SCALE * (1.0 + AERIAL_RAIN_BOOST * rainStrength);
 
-    vec4 aerial = sampleAerialLut(normalize(viewToWorldDirection(viewPos)), tEff,
-                                  sunDirWorld, moonDirWorld, horizon);
+    vec4 aerial = sampleAerialLut(dirWorld, tEff, sunDirWorld, moonDirWorld, horizon);
     color = mix(color, color * aerial.a + aerial.rgb, fade);
 }
 #else
 // 下界统一雾档：均匀介质指数透射解析式（保持与 LUT 档一致的签名）
-void applyAerialPerspective(inout vec3 color, vec3 viewPos,
-                            vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+void applyAerialPerspectiveDist(inout vec3 color, vec3 dirWorld, float distWorld,
+                                vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     if (isEyeInWater != 0) return;
 
-    float distWorld = length(viewPos);
     float fade = smoothstep(far * NETHER_AERIAL_FOG_START, far * NETHER_AERIAL_FOG_END, distWorld);
     if (fade <= 0.0) return;
 
@@ -146,6 +137,14 @@ void applyAerialPerspective(inout vec3 color, vec3 viewPos,
     color = mix(color, color * transmit + NETHER_FOG_COLOR * (1.0 - transmit), fade);
 }
 #endif
+
+// 对几何像素就地施加空气透视（surface * T + S）；水下、LUT 无效或起始门内直接跳过
+void applyAerialPerspective(inout vec3 color, vec3 viewPos,
+                            vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+    float distWorld = length(viewPos);
+    vec3 dirWorld = distWorld > 1e-4 ? (viewToWorldDirection(viewPos) / distWorld) : vec3(0.0, 1.0, 0.0);
+    applyAerialPerspectiveDist(color, dirWorld, distWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
+}
 
 #endif
 

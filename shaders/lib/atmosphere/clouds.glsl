@@ -120,7 +120,7 @@ float cloudSunContrast(float mu) {
 // 近处云瓣和地平线云带共享同一晨光响应与天空补光。
 vec3 cloudDawnLight(vec3 skyAmbient, float ambLuma, float skyLuma, float mu,
                     float beam, float edge, float rimMask, float ao) {
-    float facing = 1.0 / (1.0 + 5.0 * max(1.0 - mu, 0.0));
+    float facing = mix(1.0 / (1.0 + 5.0 * max(1.0 - mu, 0.0)), twilightSunward(mu), 0.36);
     vec3 gold = mix(SKY_DAWN_AMBER, SKY_DAWN_CORE, 0.75 + 0.24 * edge);
     gold = mix(vec3(1.0), gold, 0.62 + 0.38 * facing);
     // 按局部天空亮度软限幅薄边前向相峰，防止亮边过曝
@@ -130,14 +130,19 @@ vec3 cloudDawnLight(vec3 skyAmbient, float ambLuma, float skyLuma, float mu,
     // 太阳升离地平薄雾前，下层云带保持漫射天光主导
     float sunrise = smoothstep(0.006, 0.030, dawnPhase());
     float reach = mix(0.025, 1.0, sunrise) + (0.06 + 0.24 * rimMask) * edge * (1.0 - sunrise);
-    vec3 fill = mix(skyAmbient, vec3(ambLuma), 0.78) * mix(0.68, 1.0, sunrise);
-    return lit * reach + fill * ao;
+    vec3 fill = mix(skyAmbient, vec3(ambLuma), 0.80) * mix(0.55, 1.0, sunrise);
+    fill *= mix(vec3(0.89, 0.91, 1.12), vec3(1.20, 0.87, 0.79), facing * (1.0 - sunrise));
+    // 云底接收冷天光，受光薄边从侧向玫瑰色过渡到向阳侧的琥珀色。
+    float scatter = skyLuma * ambLuma / max(ambLuma + 0.35 * skyLuma, 1e-5);
+    vec3 rimTint = mix(vec3(1.50, 0.67, 0.58), vec3(2.18, 0.86, 0.23), facing);
+    float rimWeight = edge * (0.48 + 1.12 * facing) * (1.0 - 0.72 * sunrise);
+    return lit * reach + fill * ao + rimTint * (scatter * rimWeight);
 }
 
 // 积云着色：短/中/宏观三级太阳定向光、双阶散射、窄 Mie 金边与天光环境；outShadowFactor 输出暗部权重
 vec3 cloudShadeCumulus(vec2 hitWorldXz, vec2 surfBaseUv, float avgH, float coreThick, float fluff, float detailSlope, float detailFade,
                        float lobe, float viewOpacity, float dawn, float driftBase, float localCov, vec2 flowBend, vec2 swirlBend,
-                       float cloudRadius, float layerThickness, vec3 dirWorld, vec3 lightDirWorld,
+                       float cloudRadius, float layerThickness, vec3 dirWorld, vec3 sunDirWorld, vec3 lightDirWorld,
                        vec3 directIrradiance, vec3 cloudTransmittance, vec3 skyAmbient, vec3 skyColor,
                        vec4 cloudFieldUvRect, bool highQuality, out float outShadowFactor) {
     // 限制高太阳角下的探针爬升斜率，保持云冠立体感
@@ -295,13 +300,25 @@ vec3 cloudShadeCumulus(vec2 hitWorldXz, vec2 surfBaseUv, float avgH, float coreT
         float beam = dot(directLight + 0.38 * silverGlow, vec3(0.2126, 0.7152, 0.0722));
         float ao = mix(heightAO, 0.85, 0.28) * (1.10 - 0.14 * body)
                  * (1.0 - 0.22 * contrast * (1.0 - facet));
-        vec3 morning = cloudDawnLight(skyAmbient, ambLuma, skyLuma, mu, beam, edge, hardLight * facet, ao);
+        float dawnMu = dot(dirWorld, sunDirWorld);
+        float sunEdge = edge * (0.45 + 0.55 * thin) * (0.56 + 0.44 * sunward);
+        sunEdge += (1.0 - sunEdge) * (1.0 - viewOpacity) * (0.28 + 0.64 * sunward) * beer2;
+        ao *= 1.0 - 0.16 * body * viewOpacity * (1.0 - exposed);
+        vec3 morning = cloudDawnLight(skyAmbient, ambLuma, skyLuma, dawnMu, beam, sunEdge, cloudSunContrast(dawnMu) * facet, ao);
         directLight = mix(directLight, morning, dawn);
         silverGlow *= 1.0 - dawn;
         ambientLight *= 1.0 - dawn;
     }
 
     // 雨天补偿晴天偏低的 BRIGHTNESS_BASE 与直射衰减，使阴云亮度与地平线雨雾齐平
+    vec2 cycle = skyDayNightWeights();
+    float litEdge = thin * (0.40 + 0.60 * sunward) * beer2;
+    float coreShade = body * viewOpacity * (1.0 - exposed);
+    directLight *= 1.0 + cycle.x * (0.21 * litEdge - 0.22 * coreShade)
+                       - cycle.y * (0.44 + 0.20 * coreShade - 0.38 * backlight * litEdge);
+    ambientLight *= mix(vec3(1.0), vec3(0.80, 0.92, 1.06), cycle.x * coreShade);
+    ambientLight *= mix(vec3(1.0), vec3(0.42, 0.55, 0.74), cycle.y);
+    silverGlow *= mix(vec3(1.0), vec3(0.64, 0.85, 1.16), cycle.y);
     float rainBrightLift = mix(1.0, 1.48, rainStrength);
     return (directLight + silverGlow + ambientLight) * (CLOUDS_2D_BRIGHTNESS * CLOUDS_2D_BRIGHTNESS_BASE * rainBrightLift);
 }
@@ -322,7 +339,7 @@ float cloudCirrusSilk(vec2 uv) {
 }
 
 // 高空薄云：同一风场内的波状卷积云与钩状卷云。
-vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWorld,
+vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 sunDirWorld, vec3 lightDirWorld,
                      vec3 directIrradiance, vec3 cloudTransmittance, vec3 skyAmbient,
                      vec3 skyColor, bool highQuality, float dawn, out float lenToCirrus) {
     lenToCirrus = -1.0;
@@ -342,6 +359,7 @@ vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWor
     vec4 weather = textureLod(noisetex, p / CLOUDS_2D_CIRRUS_BAND_SIZE + vec2(0.22, 0.14), 0.0);
     float cover = (CLOUDS_2D_COVERAGE - 0.55) * 0.65;
     float bank = smoothstep(0.54, 0.91, dot(weather.ar, vec2(0.70, 0.30)) + cover - 0.028 * dawn);
+    vec2 cycle = skyDayNightWeights();
     float firstLight = dawn * (1.0 - smoothstep(0.03, 0.13, lightDirWorld.y));
     vec4 plumeSample = textureLod(noisetex, p / vec2(120000.0, 42000.0) + vec2(0.61, 0.37), 0.0);
     float weatherPlume = clamp((mix(plumeSample.a, plumeSample.r, 0.35) - 0.516) * 1.42 + 0.415, 0.0, 1.0);
@@ -372,6 +390,9 @@ vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWor
         float veil = smoothstep(0.24, 0.80, cellR * 0.55 + weatherPlume * 0.45);
         float layer = mix(0.51 + (cellR - 0.5) * 0.26, crest, detail);
         scales = bank * mix(layer, layer * (0.24 + 0.52 * veil) + 0.22 * veil, dawn);
+        // 利用已有的宽频云纱调节鱼鳞纹，夜间在云带间保留更多星空。
+        float veilBreak = smoothstep(0.16, 0.86, veil + 0.24 * flow.y);
+        scales *= mix(1.0, 0.18 + 0.76 * veilBreak, 0.86 * cycle.x + cycle.y);
     }
 
     float wisps = 0.0;
@@ -392,6 +413,7 @@ vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWor
     float distanceFade = 1.0 - smoothstep(24000.0, CLOUDS_2D_CIRRUS_FAR_END, lenToCirrus);
     float opacity = density * CLOUDS_2D_CIRRUS_STRENGTH * rainGate * distanceFade;
     opacity *= 1.0 + dawn * (0.17 * bank - 0.13);
+    opacity *= 1.0 - 0.14 * cycle.x - 0.30 * cycle.y;
     if (opacity < 1e-4) return vec4(0.0);
 
     // 厚处削弱直射并保留冷色天空漫射，薄丝在逆光下透亮。
@@ -405,7 +427,8 @@ vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWor
                 * (phase * shading + halo * (1.0 - density * 0.75));
     vec3 ambient = skyAmbient * CLOUDS_2D_CIRRUS_AMBIENT_SCALE * (0.93 + 0.14 * scales);
     if (dawn > 0.0) {
-        float facing = 1.0 / (1.0 + 6.0 * max(1.0 - mu, 0.0));
+        float dawnMu = dot(dirWorld, sunDirWorld);
+        float facing = mix(1.0 / (1.0 + 6.0 * max(1.0 - dawnMu, 0.0)), twilightSunward(dawnMu), 0.32);
         float edge = clamp(0.61 - 0.28 * scales + 0.35 * relief, 0.0, 1.0);
         float beam = dot(direct, vec3(0.2126, 0.7152, 0.0722));
         float fill = max(dot(skyColor, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -415,11 +438,18 @@ vec4 cloudEvalCirrus(vec3 origin, vec3 dirWorld, vec2 earthHit, vec3 lightDirWor
         vec3 gold = mix(SKY_DAWN_AMBER, SKY_DAWN_CORE, 0.79 + 0.21 * edge);
         gold = mix(vec3(1.0), gold, 0.48 + 0.52 * facing);
         float transmission = 0.065 + (0.21 + 0.39 * facing) * edge * edge;
-        direct = mix(direct, gold * (beam * transmission + fill * facing * edge), dawn);
+        vec3 skyFill = mix(gold, vec3(1.55, 0.89, 0.56), 0.65);
+        direct = mix(direct, gold * beam * transmission + skyFill * fill * facing * edge, dawn);
         // 阳光尚未触及低云层时，高空向阳薄丝先泛起暖金亮边
-        direct += vec3(1.66, 0.98, 0.39) * (firstLight * facing * fillSoft * (2.75 + edge));
-        ambient *= 1.0 - dawn * (0.22 + 0.14 * scales);
+        float silkLight = clamp(1.04 + 0.80 * relief - 0.49 * density, 0.28, 1.18);
+        vec3 silkTint = mix(vec3(1.62, 0.68, 0.54), vec3(1.94, 0.89, 0.33), facing);
+        direct += silkTint * (firstLight * (0.12 + 0.88 * facing) * fillSoft * (1.45 + 2.35 * edge) * silkLight);
+        ambient *= mix(vec3(1.0), vec3(0.82, 0.69, 0.76) * (1.0 - 0.33 * scales), dawn);
     }
+    float moonward = 1.0 / (1.0 + 20.0 * max(1.0 - mu, 0.0));
+    direct *= 1.0 + cycle.x * (0.48 * relief - 0.16 * density)
+                  + cycle.y * (0.54 * moonward - 0.48);
+    ambient *= mix(vec3(1.0), vec3(0.49, 0.62, 0.81), cycle.y);
     vec3 color = (direct + ambient) * (CLOUDS_2D_BRIGHTNESS * CLOUDS_2D_BRIGHTNESS_BASE);
     float haze = exp(-max(lenToCirrus - 16000.0, 0.0) * (0.000022 - 0.000009 * dawn));
     return vec4(mix(skyColor, color, 0.95 * haze), opacity);
@@ -456,7 +486,7 @@ void cloudAccumEnvelopeStep(vec4 baseSample, float hStep, vec2 stepWorldXz,
 
 // 世界系双层云总入口（dirWorld 须已归一化）；返回未预乘 (rgb, alpha)
 // highQuality = true 用于主天空全精度路径，false 用于天空盒烘焙快路径
-vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 lightDirWorld, vec3 directIrradiance,
+vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 lightDirWorld, vec3 directIrradiance,
                           vec3 cloudTransmittance, vec3 skyAmbient, vec3 skyColor,
                           vec4 cloudFieldUvRect, bool highQuality) {
     vec3 origin = vec3(0.0, EARTH_RADIUS + cameraPosition.y, 0.0);
@@ -660,7 +690,7 @@ vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 lightDirWorld, vec3 directIrradian
                 float shadowFactor;
                 vec3 cumulusRgb = cloudShadeCumulus(weightedWorldXz, surfBaseUv, avgH, coreThick, fluff, detailSlope, detailFade,
                                                     lobe, cumulusAlpha, dawn, driftBase, localCov, flowBend, swirlBend,
-                                                    rBase, layerThickness, dirWorld, lightDirWorld,
+                                                    rBase, layerThickness, dirWorld, sunDirWorld, lightDirWorld,
                                                     directIrradiance, cloudTransmittance, skyAmbient, skyColor,
                                                     cloudFieldUvRect, highQuality, shadowFactor);
 
@@ -672,8 +702,8 @@ vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 lightDirWorld, vec3 directIrradian
                 skyBlend = mix(skyBlend, 0.09 + 0.40 * skyBlend + 0.19 * distant, dawn);
                 float dawnFill = dawn * smoothstep(0.085, 0.36, dirWorld.y)
                                 * (1.0 - smoothstep(0.04, 0.14, lightDirWorld.y));
-                float nearSun = cloudSunContrast(dot(dirWorld, lightDirWorld));
-                skyBlend += (1.0 - skyBlend) * 0.48 * dawnFill * (1.0 - 0.82 * nearSun);
+                float nearSun = cloudSunContrast(dot(dirWorld, sunDirWorld));
+                skyBlend += (1.0 - skyBlend) * 0.32 * dawnFill * (1.0 - 0.82 * nearSun);
                 cumulusRgb = mix(cumulusRgb, skyColor, skyBlend);
 
                 cumulusAlpha += 0.18 * dawn * cumulusAlpha * (1.0 - cumulusAlpha);
@@ -698,14 +728,15 @@ vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 lightDirWorld, vec3 directIrradian
         float beam = dot(directIrradiance * cloudTransmittance, vec3(0.2126, 0.7152, 0.0722))
                    * CLOUDS_2D_DIRECT_SCALE * (0.16 + 0.12 * cloudDualPhase(mu));
         float edge = mix(0.32, 0.10, coverage);
-        vec3 morning = cloudDawnLight(skyAmbient, ambLuma, max(light, 1e-4), mu, beam, edge, 0.0, 0.68)
+        float dawnMu = dot(dirWorld, sunDirWorld);
+        vec3 morning = cloudDawnLight(skyAmbient, ambLuma, max(light, 1e-4), dawnMu, beam, edge, 0.0, 0.68)
                      * (CLOUDS_2D_BRIGHTNESS * CLOUDS_2D_BRIGHTNESS_BASE);
         // 先消除云雾色差再填平云隙，避免中间出现一条更暗的实色带。
         float bank = smoothstep(48000.0, 120000.0, shellDistance);
         vec3 distantColor = mix(morning, skyColor, 0.62 + 0.38 * bank);
         coverage = mix(coverage, 1.0, bank * bank);
         float a = cumulusResult.a * (1.0 - farWeight);
-        float b = farWeight * coverage * 0.86 * smoothstep(0.00004, 0.003, 1.0 - mu);
+        float b = farWeight * coverage * 0.86 * smoothstep(0.00004, 0.003, 1.0 - dawnMu);
         cumulusResult = vec4(mix(cumulusResult.rgb, distantColor, b / max(a + b, 1e-6)), a + b);
     }
     float farMelt = 1.0 - smoothstep(cloudEnd - 40000.0, cloudEnd, shellDistance);
@@ -716,7 +747,7 @@ vec4 getPlanarCloudsWorld(vec3 dirWorld, vec3 lightDirWorld, vec3 directIrradian
     vec4 cirrusResult = vec4(0.0);
     float lenToCirrus = -1.0;
     if (cumulusResult.a < 1.0 || cameraPosition.y >= CLOUDS_2D_CIRRUS_HEIGHT) {
-        cirrusResult = cloudEvalCirrus(origin, dirWorld, earthHit, lightDirWorld,
+        cirrusResult = cloudEvalCirrus(origin, dirWorld, earthHit, sunDirWorld, lightDirWorld,
                                        directIrradiance, cloudTransmittance, skyAmbient,
                                        skyColor, highQuality, dawn, lenToCirrus);
     }

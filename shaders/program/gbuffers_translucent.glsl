@@ -32,8 +32,11 @@ flat VARYING vec2 vJitter;       // TAA 抖动（UV 域，帧级常量免插值�
 flat VARYING vec3 vSunDirection; // 帧级光照与大气数据（均免透视插值）
 flat VARYING vec3 vMoonDirection;
 flat VARYING vec3 vLightDirection;
-flat VARYING vec3 vDirectIrradiance;
-flat VARYING vec3 vDirectTransmittance;
+flat VARYING vec3 vDirectLight;
+#ifndef DIM_NO_ATMOSPHERE
+flat VARYING vec4 vSunDiskTrans;
+flat VARYING vec3 vMoonDiskTrans;
+#endif
 flat VARYING vec3 vSkyAmbient;
 flat VARYING vec3 vHorizon;
 // 打包标量标记降低插值属性加载：x=skyLutValid, y=bgDecodeScale, z=afterDeferred, w=isWater
@@ -60,9 +63,16 @@ void main() {
         if (vWaterFlags.w > 0.5) {
             // 水面：免采图集（雾基色取顶点水色），着色器内完成合成并以 alpha=1 覆写
             vec3 waterFaceNormalW = viewToWorldDirection(normalize(cross(waterDpdx, waterDpdy)));
+#ifdef DIM_NO_ATMOSPHERE
+            vec4 sunDiskTrans = vec4(0.0);
+            vec3 moonDiskTrans = vec3(0.0);
+#else
+            vec4 sunDiskTrans = vSunDiskTrans;
+            vec3 moonDiskTrans = vMoonDiskTrans;
+#endif
             vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
                                                 vSunDirection, vMoonDirection, vLightDirection, vHorizon,
-                                                vWaterFlags.x, vDirectIrradiance, vDirectTransmittance,
+                                                vWaterFlags.x, vDirectLight, sunDiskTrans, moonDiskTrans,
                                                 vSkyAmbient, vWaterFlags.y, vJitter, waterFaceNormalW,
                                                 vWaveCapCS);
             outColor = vec4(composited, 1.0);
@@ -95,13 +105,21 @@ void main() {
     vViewPos = (gl_ModelViewMatrix * gl_Vertex).xyz;
     vJitter = taaJitterUV();
 
-    // 帧级光照、大气与地平线数据（与 fullscreen_vsh 保持一致）
+    // 帧级光照、大气与地平线数据（与 fullscreen_vsh 严格同源）
     vSunDirection = normalize(viewToWorldDirection(sunPosition));
     vMoonDirection = normalize(viewToWorldDirection(moonPosition));
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    vDirectIrradiance = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y);
-    vDirectTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + max(cameraPosition.y, 1.0),
-                                                    vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
+    float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
+#ifdef DIM_NO_DIRECT_LIGHT
+    vDirectLight = vec3(0.0);
+#else
+    vDirectLight = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y)
+                 * surfaceDirectTransmittance(r, vLightDirection, vSunDirection);
+#endif
+#ifndef DIM_NO_ATMOSPHERE
+    vSunDiskTrans = celestialSunTransmittance(r, vSunDirection);
+    vMoonDiskTrans = celestialMoonTransmittance(r, vMoonDirection);
+#endif
     vHorizon = observerHorizonGeometry();
 
     float lutValid;

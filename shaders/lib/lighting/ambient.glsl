@@ -30,8 +30,8 @@ void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti
     lutValid = skyLutValid ? 1.0 : 0.0;
 
     if (skyLutValid) {
-        // 4 点 LUT 采样（天顶、向阳低空、侧向中空、背阳低空）；月半区方位与日相反，交叉相加保持同轴
-        int xSun  = int(float(SKYVIEW_LUT_W - 1) * 0.15);
+        // 4 点 LUT 采样（天顶、向阳低空、侧向中空、背阳低空）；向阳点错开 0° 避开 dawnFan 窄核，月半区交叉相加保持同轴
+        int xSun  = int(float(SKYVIEW_LUT_W - 1) * 0.22);
         int xSide = int(float(SKYVIEW_LUT_W - 1) * 0.707);
         int xAnti = SKYVIEW_LUT_W - 1;
         int ySun  = int(float(SKYVIEW_LUT_H - 1) * 0.33);
@@ -58,8 +58,8 @@ void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti
 
         float baseScale = SKY_AMBIENT_BRIGHTNESS * SKY_AMBIENT_MULTI_SCALE;
         skyUp   = (0.50 * pZen + 0.14 * pSun + 0.22 * pSide + 0.14 * pAnti) * baseScale;
-        skySun  = (0.18 * pZen + 0.56 * pSun + 0.26 * pSide) * (baseScale * SKY_AMBIENT_SUN_SIDE_SCALE);
-        skyAnti = (0.50 * pZen + 0.25 * pSide + 0.25 * pAnti) * (baseScale * SKY_AMBIENT_ANTI_SIDE_SCALE);
+        skySun  = (0.18 * pZen + 0.56 * pSun + 0.26 * pSide) * (baseScale * SKY_AMBIENT_SIDE_SCALE);
+        skyAnti = (0.50 * pZen + 0.25 * pSide + 0.25 * pAnti) * (baseScale * SKY_AMBIENT_SIDE_SCALE);
 
         // sky-view LUT 已含完整雨天调制（去饱和 / SKY_RAIN_TINT / 压暗），此处仅柔化水平方向差避免双重偏色
         if (rainStrength > 0.0) {

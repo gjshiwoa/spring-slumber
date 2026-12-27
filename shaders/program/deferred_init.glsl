@@ -132,7 +132,7 @@ void main() {
 #endif
         float cloudAlpha = 0.0;
 #ifdef CLOUDS_2D
-        vec4 cloud = getPlanarCloudsWorld(skyDirWorld, vLightDirection,
+        vec4 cloud = getPlanarCloudsWorld(skyDirWorld, vSunDirection, vLightDirection,
                                           vDirectIrradiance, vCloudTransmittance, vCloudSkyAmbient,
                                           skyBase, vCloudFieldUvRect, true);
         cloudAlpha = cloud.a;
@@ -143,18 +143,12 @@ void main() {
         if (skyFogFactor > 0.0) {
             color = mix(color, horizonFogColor, skyFogFactor);
         }
-        // 高亮盘面随光学厚度快速衰减，散射日晕可穿过薄云。
-        float trans = 1.0 - cloudAlpha;
-        float haloVis = trans * trans;
-        float trans4 = haloVis * haloVis;
-        float trans8 = trans4 * trans4;
-        float daylight = smoothstep(0.10, 0.32, vSunDirection.y) * (1.0 - rainStrength);
-        float diskVis = trans8 * mix(trans8, haloVis, daylight);
-        haloVis = mix(haloVis, trans, 0.65 * daylight);
+        // 高亮盘面随光学厚度快速衰减，散射日晕可穿过薄云（与水面反射共用分项遮挡公式）
+        float diskVis;
+        float haloVis;
+        float celestialVis;
+        skyCloudCelestialVisibility(cloudAlpha, vSunDirection.y, diskVis, haloVis, celestialVis);
         color += sunDisk * diskVis + sunHalo * haloVis;
-        float celestialVis = 1.0 - smoothstep(0.08, 0.50, cloudAlpha);
-        celestialVis *= celestialVis;
-        celestialVis *= celestialVis;
         color += (celestial + stars * (1.0 - skyFogFactor)) * celestialVis;
 #endif // DIM_NO_ATMOSPHERE
     } else {

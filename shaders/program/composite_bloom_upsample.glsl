@@ -118,7 +118,7 @@ void main() {
         } else {
             vec3 skyboxBase = getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection,
                                                vSkyHorizon, vSkyLutValid > 0.5);
-            outMisc = getPlanarCloudsWorld(skyboxDir, vLightDirection,
+            outMisc = getPlanarCloudsWorld(skyboxDir, vSkySunDirection, vLightDirection,
                                            vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
                                            skyboxBase, vec4(0.0), false);
         }
@@ -184,7 +184,7 @@ void main() {
     // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式，使用纯大气天光避免云环境光自反馈）
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
     vDirectIrradiance = frameDirectIrradiance(vSkySunDirection.y, vSkyMoonDirection.y);
-    vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
+    vCloudTransmittance = cloudDirectTransmittance(vLightDirection, vSkySunDirection);
     vSkyAmbient = cloudSkyAmbient;
 #endif
 #endif

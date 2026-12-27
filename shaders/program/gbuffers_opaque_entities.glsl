@@ -106,20 +106,18 @@ void main() {
     vColor = gl_Color;
     vLmcoord = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;
 
-    // 帧级天光与直射数据（供 deferred 之后的前向路径使用）
+    // 帧级天光与直射数据（与 fullscreen_vsh 统一，供 deferred 之后的前向路径使用）
     float lutValid;
     vSkyAmbient = skyAmbientColor(lutValid);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    float sunHeight = normalize(viewToWorldDirection(sunPosition)).y;
-    vDirectIrradiance = frameDirectIrradiance(sunHeight,
+    vec3 sunDirWorld = normalize(viewToWorldDirection(sunPosition));
+    vDirectIrradiance = frameDirectIrradiance(sunDirWorld.y,
                                               normalize(viewToWorldDirection(moonPosition)).y);
-    vDirectTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + max(cameraPosition.y, 1.0),
-                                                    vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
-
-#ifndef DIM_NO_DIRECT_LIGHT
-    float dawn = clearDawnWeight() * smoothstep(0.0, 0.015, sunHeight);
-    vDirectTransmittance = surfaceDawnTransmission(vDirectTransmittance, dawn);
-    vSkyAmbient = dawnSideLight(vSkyAmbient, vSkyAmbient, dawn);
+#ifdef DIM_NO_DIRECT_LIGHT
+    vDirectTransmittance = vec3(0.0);
+#else
+    vDirectTransmittance = surfaceDirectTransmittance(EARTH_RADIUS + max(cameraPosition.y, 1.0),
+                                                      vLightDirection, sunDirWorld);
 #endif
     vAfterDeferred = isAfterDeferred() ? 1.0 : 0.0;
 }

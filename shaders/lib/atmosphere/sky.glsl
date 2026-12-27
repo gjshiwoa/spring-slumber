@@ -72,12 +72,12 @@ vec3 sampleSkyViewLutHalf(vec4 rect, vec2 param) {
     return textureLod(gaux4, rect.xy + localUv * rect.zw, 0.0).rgb;
 }
 
-// LUT 未就绪时的回退天空色
+// LUT 未就绪时的回退天空色（同步雨天去饱和与压暗，与 ambient 回退一致）
 vec3 fallbackSkyColor(vec3 dirWorld, vec3 sunDirWorld) {
     float day = smoothstep(-0.10, 0.25, sunDirWorld.y);
     vec3 ambientRadiance = mix(NIGHT_SKY_AMBIENT, DAY_SKY_AMBIENT, day) / PI;
     float hemisphere = mix(0.18, 1.0, smoothstep(-0.15, 0.55, dirWorld.y));
-    return ambientRadiance * (0.45 * SKY_BRIGHTNESS * hemisphere);
+    return applySkyRainModulation(ambientRadiance * (0.45 * SKY_BRIGHTNESS * hemisphere), rainStrength);
 }
 
 // 世界系方向天空采样（dirWorld 须已归一化）：叠加日/月半区并附加夜晚大气气辉
@@ -94,13 +94,7 @@ vec3 getSkyColorWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 h
     color = lutValid ? color : fallbackSkyColor(dirWorld, sunDirWorld);
 
     // 夜晚大气气辉（防止无月夜空坠入纯黑）
-    if (sunDirWorld.y < SKY_AIRGLOW_SUN_MAX) {
-        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirWorld.y);
-        float elev = clamp(dirWorld.y, 0.0, 1.0);
-        vec3 airglow = mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev));
-        color += airglow * (nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength));
-    }
-    return color;
+    return color + skyAirglow(dirWorld.y, sunDirWorld.y);
 }
 
 // 晴晨 LUT 已含贴地薄雾：远景几何保持实际仰角采样，天空本身不再叠压第二道边界雾带
@@ -112,6 +106,15 @@ float skyBoundaryWeight(float y, float top) {
     return (1.0 - smoothstep(0.0, top, y)) * (1.0 - clearDawnWeight());
 }
 
+// 边界雾最大距离（含 Voxy 远景视距，供 fog.glsl 与水面 SSR 命中雾共用）
+float boundaryFogDistance() {
+    float boundaryDistance = max(far, 1.0);
+#ifdef VOXY
+    boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
+#endif
+    return boundaryDistance;
+}
+
 // 晴晨边界雾的太阳半区方位参数：在 dawnFan 红斑仰角带内沿同仰角平滑外推至红斑外缘采样，
 // 保持天空 LUT 原样不变而避免几何边界雾被太阳附近红斑污染
 float boundaryFogSunAzimuthParam(vec3 dirWorld, vec3 sunDirWorld) {
@@ -120,19 +123,34 @@ float boundaryFogSunAzimuthParam(vec3 dirWorld, vec3 sunDirWorld) {
     if (dawn <= 0.0) return sunAzim;
 
     float h = dirWorld.y - sunDirWorld.y;
-    float fanAmp = dawn
-                 * smoothstep(-0.032, 0.002, sunDirWorld.y)
-                 * (1.0 - smoothstep(0.025, 0.105, sunDirWorld.y))
-                 * smoothstep(-0.042, -0.005, h)
-                 * (1.0 - smoothstep(0.025, 0.24, h));
+    float fanAmp = dawn * dawnFanSunFade(sunDirWorld.y)
+                 * smoothstep(SKY_DAWN_FAN_H_MIN, SKY_DAWN_FAN_H_RISE, h)
+                 * (1.0 - smoothstep(SKY_DAWN_FAN_H_FADE0, SKY_DAWN_FAN_H_FADE1, h));
     if (fanAmp <= 0.04) return sunAzim;
 
-    float k = sqrt(log2(fanAmp / 0.04) / 1.25) * smoothstep(0.04, 0.10, fanAmp);
-    float wOuter = 0.052 + 1.65 * max(h, 0.0);
+    float k = sqrt(log2(fanAmp / 0.04) / SKY_DAWN_FAN_DECAY) * smoothstep(0.04, 0.10, fanAmp);
+    float wOuter = SKY_DAWN_FAN_OUTER_W0 + SKY_DAWN_FAN_OUTER_SLOPE * max(h, 0.0);
     float cosProd = sqrt(max((1.0 - dirWorld.y * dirWorld.y)
                            * (1.0 - sunDirWorld.y * sunDirWorld.y), 1e-4));
     float minAz = min(0.5 * k * wOuter / sqrt(cosProd), 0.35) * (1.0 - sunAzim * sunAzim);
     return sqrt(sunAzim * sunAzim + minAz * minAz);
+}
+
+// 边界雾目标天色（统一供 fog.glsl 与水面 SSR 命中雾消费）：同步 fogElevation、dawnFan 方位绕行与夜空气辉
+vec3 getBoundaryFogColorWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+    dirWorld.y = fogElevation(dirWorld.y, horizon);
+    if (!lutValid)
+        return getSkyColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, false);
+
+    float zenithParam = skyViewLutZenithParam(dirWorld, horizon);
+    vec3 color = vec3(0.0);
+    if (sunDirWorld.y > SKY_LIGHT_MIN_HEIGHT)
+        color += sampleSkyViewLutHalf(skyViewLutSunRect(),
+                                      vec2(boundaryFogSunAzimuthParam(dirWorld, sunDirWorld), zenithParam));
+    if (moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT)
+        color += sampleSkyViewLutHalf(skyViewLutMoonRect(),
+                                      vec2(skyViewLutAzimuthParam(dirWorld, moonDirWorld), zenithParam));
+    return color + skyAirglow(dirWorld.y, sunDirWorld.y);
 }
 
 // 主天空 + 地平线边界雾复用采样：仅查一次 gaux4 尺寸并复用日/月方位角参数，免除边界雾二次求值
@@ -158,10 +176,8 @@ vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, v
         color = fallbackSkyColor(dirWorld, sunDirWorld);
     }
 
-    float airglowScale = 0.0;
-    if (sunDirWorld.y < SKY_AIRGLOW_SUN_MAX) {
-        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirWorld.y);
-        airglowScale = nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength);
+    float airglowScale = skyAirglowScale(sunDirWorld.y);
+    if (airglowScale > 0.0) {
         float elev = clamp(dirWorld.y, 0.0, 1.0);
         color += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev)) * airglowScale;
     }
@@ -169,17 +185,37 @@ vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, v
     outHorizonColor = vec3(0.0);
     if (needHorizon) {
         float fogY = fogElevation(dirWorld.y, horizon);
+        vec3 fogDir = vec3(dirWorld.x, fogY, dirWorld.z);
         float fogZenith = fogY == dirWorld.y ? zenithParam
                         : (fogY == -horizon.x ? 0.5 : skyViewLutZenithParam(vec3(0.0, fogY, 0.0), horizon));
         if (lutValid) {
-            if (hasSun)  outHorizonColor += sampleSkyViewLutHalf(sunRect,  vec2(sunAzim,  fogZenith));
-            if (hasMoon) outHorizonColor += sampleSkyViewLutHalf(moonRect, vec2(moonAzim, fogZenith));
+            float fogSunAzim = hasSun ? boundaryFogSunAzimuthParam(fogDir, sunDirWorld) : 0.0;
+            if (hasSun)  outHorizonColor += sampleSkyViewLutHalf(sunRect,  vec2(fogSunAzim, fogZenith));
+            if (hasMoon) outHorizonColor += sampleSkyViewLutHalf(moonRect, vec2(moonAzim,   fogZenith));
         } else {
-            outHorizonColor = fallbackSkyColor(vec3(dirWorld.x, fogY, dirWorld.z), sunDirWorld);
+            outHorizonColor = fallbackSkyColor(fogDir, sunDirWorld);
         }
-        if (airglowScale > 0.0) outHorizonColor += SKY_AIRGLOW_HORIZON * airglowScale;
+        if (airglowScale > 0.0) {
+            float fogElev = clamp(fogY, 0.0, 1.0);
+            outHorizonColor += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(fogElev)) * airglowScale;
+        }
     }
     return color;
+}
+
+// 云层对天体的分项透射遮挡（主天空与水面反射共用）：日盘随厚云快衰、散射日晕可穿透薄云
+void skyCloudCelestialVisibility(float cloudAlpha, float sunY,
+                                 out float diskVis, out float haloVis, out float celestialVis) {
+    float trans = 1.0 - cloudAlpha;
+    haloVis = trans * trans;
+    float trans4 = haloVis * haloVis;
+    float trans8 = trans4 * trans4;
+    float daylight = smoothstep(0.10, 0.32, sunY) * (1.0 - rainStrength);
+    diskVis = trans8 * mix(trans8, haloVis, daylight);
+    haloVis = mix(haloVis, trans, 0.65 * daylight);
+    celestialVis = 1.0 - smoothstep(0.08, 0.50, cloudAlpha);
+    celestialVis *= celestialVis;
+    celestialVis *= celestialVis;
 }
 
 // 视图系方向天空采样包装
