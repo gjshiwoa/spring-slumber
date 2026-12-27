@@ -6,16 +6,33 @@
 #ifdef BOUNDARY_FOG
 
 #ifndef FOG_UNIFIED_COLOR
-// 几何远端仍需在地平线上完全融入天空。
+// 几何远端统一按 BOUNDARY_FOG_ZENITH 随仰角柔和淡出（日出不再截短至贴地窄带）
 float boundaryFogZenithFactor(float viewY) {
-    float top = mix(BOUNDARY_FOG_ZENITH, SKY_DAWN_FOG_ZENITH, clearDawnWeight());
-    return 1.0 - smoothstep(0.0, top, viewY);
+    return 1.0 - smoothstep(0.0, BOUNDARY_FOG_ZENITH, viewY);
 }
 
-// 晴晨按实际视线读回天空雾色。
+// 边界雾目标天色：晴晨沿实际仰角采样并绕过太阳附近 dawnFan 红斑区，避免雾带出现怪异红斑
 vec3 boundaryFogColor(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     dirWorld.y = fogElevation(dirWorld.y, horizon);
-    return getSkyColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
+    if (!lutValid)
+        return getSkyColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, false);
+
+    float zenithParam = skyViewLutZenithParam(dirWorld, horizon);
+    vec3 color = vec3(0.0);
+    if (sunDirWorld.y > SKY_LIGHT_MIN_HEIGHT)
+        color += sampleSkyViewLutHalf(skyViewLutSunRect(),
+                                      vec2(boundaryFogSunAzimuthParam(dirWorld, sunDirWorld), zenithParam));
+    if (moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT)
+        color += sampleSkyViewLutHalf(skyViewLutMoonRect(),
+                                      vec2(skyViewLutAzimuthParam(dirWorld, moonDirWorld), zenithParam));
+
+    if (sunDirWorld.y < SKY_AIRGLOW_SUN_MAX) {
+        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirWorld.y);
+        float elev = clamp(dirWorld.y, 0.0, 1.0);
+        vec3 airglow = mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev));
+        color += airglow * (nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength));
+    }
+    return color;
 }
 
 // 天空与远景云的前置边界雾（在叠加日月盘与解析日晕前调用），返回雾权重供云遮挡与星盘联动

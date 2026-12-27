@@ -17,16 +17,16 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, vec3 dire
 #ifndef DIM_NO_DIRECT_LIGHT
     vec3 lightDirWorld = vLightDirection;
 
-    // 植被 SSS：wrap 漫反射 + 薄片背光透射（正逆光不归零）；水下仅温和收敛 SSS 增量，避免背光硬截断发黑或泛荧光绿
+    // 植被 SSS：大幅弱化 cos(N, L) 让明暗以软阴影主导，同时用向光->背光平滑斜率保留自然背光感
     float ndl = dot(normalWorld, lightDirWorld);
     float ndlPos = max(ndl, 0.0);
     float ndlWrapped = ndlPos;
     if (sssStrength > 0.0) {
-        float sssWrap = SSS_WRAP_MAX * sssStrength;
-        float wrapped = clamp((ndl + sssWrap) / (1.0 + sssWrap), 0.0, 1.0);
-        float backlit = max(-ndl, 0.0) * (SSS_BACKLIT_MAX * sssStrength);
-        float sssContrib = max(max(wrapped, backlit) - ndlPos, 0.0);
-        ndlWrapped = ndlPos + sssContrib * (isEyeInWater == 1 ? SSS_UNDERWATER_SCALE : 1.0);
+        float invS = 1.0 - sssStrength;
+        float softBlend = (1.0 - invS * invS) * SSS_FLAT_BLEND_MAX
+                        * (isEyeInWater == 1 ? SSS_UNDERWATER_SCALE : 1.0);
+        float softNdl = mix(SSS_BACK_NDL, 1.0, ndl * 0.5 + 0.5);
+        ndlWrapped = mix(ndlPos, softNdl, softBlend);
     }
 
     // 直射天光门（水下浅中水保通透、深水随天光平滑衰减，陆地保留洞穴低天光反漏光门控）

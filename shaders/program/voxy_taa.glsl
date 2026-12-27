@@ -2,6 +2,8 @@
 #include "/lib/common/globals/constants.glsl"
 #ifdef SR_UPSCALE
 vec2 jitter = voxyTaaJitter;
+#elif defined(TAAU)
+vec2 jitter = TAA_JITTER_SAMPLES[frameCounter & 15] * TAA_JITTER_SCALE;
 #else
 vec2 jitter = TAA_JITTER_SAMPLES[frameCounter & 7] * TAA_JITTER_SCALE;
 #endif

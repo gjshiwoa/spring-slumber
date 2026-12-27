@@ -32,8 +32,9 @@ VARYING vec3 vSkySunOpticalDepth;
 VARYING vec3 vSkyMoonOpticalDepth;
 VARYING vec3 vSkySunAmbientField;
 VARYING vec3 vSkyMoonAmbientField;
+flat VARYING float vSkyLutValid;
 #ifdef CLOUDS_2D
-// 云天空盒烘焙帧数据（与 fullscreen_vsh 同名同式）
+// 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式）
 VARYING vec3 vLightDirection;
 VARYING vec3 vDirectIrradiance;
 VARYING vec3 vCloudTransmittance;
@@ -72,15 +73,7 @@ void main() {
         // 自动曝光槽位：单纹素测光平滑，rg 同步保存本帧新曝光与上帧生效曝光供 TAA 重映射
         float target = targetExposure(sceneAverageLuminance());
 #ifndef DIM_NO_ATMOSPHERE
-        // Keep bright sky detail when dark terrain fills most of the metering area.
-        float outdoor = smoothstep(90.0, 220.0, float(eyeBrightnessSmooth.y));
-        float daylight = smoothstep(0.0, 0.005, dawnPhase());
-        float exteriorDawn = clearDawnWeight() * outdoor * float(isEyeInWater == 0);
-        float protection = exteriorDawn * daylight;
-        target *= 1.0 - protection * mix(0.10, 0.44, smoothstep(0.08, 0.32, target));
-        // Lift sky-dominated readings around first light. Roll off for dark foregrounds.
-        float firstLight = smoothstep(-0.006, 0.001, dawnPhase()) * (1.0 - smoothstep(0.005, 0.021, dawnPhase()));
-        target *= 1.0 + 1.36 * exteriorDawn * firstLight / (1.0 + 5.0 * target);
+        target = adjustDawnTargetExposure(target, dawnPhase(), clearDawnWeight());
 #endif
         outMisc = vec4(adaptedExposurePair(target), 0.0, 1.0);
     } else if (pixel == PASS_ORDER_MARKER_TEXEL) {
@@ -88,6 +81,14 @@ void main() {
         outMisc = vec4(0.0);
     }
 #ifndef DIM_NO_ATMOSPHERE
+    else if (pixel == AMBIENT_UP_TEXEL) {
+        // 天空盒半球环境光预烘焙（含大气 LUT + 夜空气辉 + 云层天空盒）
+        outMisc = skyboxAmbientBakeTexel(0, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
+    } else if (pixel == AMBIENT_SUN_TEXEL) {
+        outMisc = skyboxAmbientBakeTexel(1, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
+    } else if (pixel == AMBIENT_ANTI_TEXEL) {
+        outMisc = skyboxAmbientBakeTexel(2, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
+    }
     else if (pixel.y < 2 * SKYVIEW_LUT_H
           && pixel.x >= SKYVIEW_LUT_ORIGIN_X
           && pixel.x <  SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W) {
@@ -115,9 +116,8 @@ void main() {
         if (skyboxDir.y < -0.05 && cameraPosition.y < CLOUDS_2D_HEIGHT) {
             outMisc = vec4(0.0);
         } else {
-            vec3 skyboxBase = skyboxDir.y > -0.05
-                ? getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, frameCounter > 1)
-                : vec3(0.0);
+            vec3 skyboxBase = getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection,
+                                               vSkyHorizon, vSkyLutValid > 0.5);
             outMisc = getPlanarCloudsWorld(skyboxDir, vLightDirection,
                                            vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
                                            skyboxBase, vec4(0.0), false);
@@ -176,13 +176,16 @@ void main() {
         ? skyAmbientField(vSkyObserverRadius, vSkyMoonDirection, vSkyMoonOpticalDepth, MOON_IRRADIANCE)
         : vec3(0.0);
 
+    float cloudSkyLutValid;
+    vec3 cloudSkyAmbient = skyAmbientPureColor(cloudSkyLutValid);
+    vSkyLutValid = cloudSkyLutValid;
+
 #ifdef CLOUDS_2D
-    // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式）
+    // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式，使用纯大气天光避免云环境光自反馈）
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    vDirectIrradiance = frameDirectIrradiance(sin(sunAngle * TAU), vSkyMoonDirection.y);
+    vDirectIrradiance = frameDirectIrradiance(vSkySunDirection.y, vSkyMoonDirection.y);
     vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
-    float cloudSkyLutValid; // 烘焙无条件执行，不消费有效性标记
-    vSkyAmbient = skyAmbientColor(cloudSkyLutValid);
+    vSkyAmbient = cloudSkyAmbient;
 #endif
 #endif
 #endif

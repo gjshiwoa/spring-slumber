@@ -21,7 +21,7 @@ vec3 plantWavingField(vec3 worldPos, float amplitude, float yWeight) {
     float t = frameTimeCounter;
     float invScale = 1.0 / WAVING_NOISE_SCALE;
 
-    // 两次错角多尺度采样：R/A 提供低频慢摆相位，G 提供高频率独立快摆相位（避开定向 B 通道）
+    // 两次错角多尺度采样：R/A 提供低频慢摆相位，G 提供高频率独立快摆相位（避开鱼鳞细胞 B 通道）
     vec4 nSlow = textureLod(noisetex, worldPos.xz * (WAVING_SLOW_SCALE * invScale), 0.0);
     vec4 nFast = textureLod(noisetex, (WAVING_FAST_ROT * worldPos.xz) * (WAVING_FAST_SCALE * invScale) + vec2(0.37, 0.71), 0.0);
 

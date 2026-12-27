@@ -1,6 +1,6 @@
 // 通用全屏顶点着色器：计算逐帧恒定的光照、方向、曝光与地平线数据并输出为 varying，
 // 供 deferred_init / deferred_ssr / composite_fog / composite_taa / final 按需声明 in 消费。
-// 需先行引入 constants、uniforms、space、noise、ambient、exposure（透射率宏需引入 atmosphere）。
+// 需先行引入 constants、uniforms、space、noise、ambient、exposure（透射率/晴晨表面光宏需 atmosphere，水波宏需 water/waves）。
 
 #ifndef PROGRAM_FULLSCREEN_VSH_GLSL
 #define PROGRAM_FULLSCREEN_VSH_GLSL
@@ -30,6 +30,7 @@ flat out vec3 vDirectTransmittance;
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
 flat out vec3 vCloudTransmittance;
 flat out vec4 vCloudFieldUvRect;
+flat out vec3 vCloudSkyAmbient;
 #endif
 #ifdef FULLSCREEN_WATER_WAVES
 flat out vec4 vWaveCapCS;
@@ -70,8 +71,8 @@ void main() {
     vLightDirView = normalize(shadowLightPosition);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
 
-    // 统一时间因子与大气顶直射辐照度
-    vSunHeight  = sin(sunAngle * TAU);
+    // 统一采用真实世界太阳/月亮高度（含 sunPathRotation 倾角投影），与大气 LUT、透射率及水面严格同轴
+    vSunHeight  = vSunDirection.y;
     vMoonHeight = vMoonDirection.y;
     vNoonFactor  = clamp(vSunHeight  * TIME_NOON_RAMP,  0.0, 1.0);
     vNightFactor = clamp(vMoonHeight * TIME_NIGHT_RAMP, 0.0, 1.0);
@@ -84,10 +85,12 @@ void main() {
     vDirectTransmittance = exp(-opticalDepthToSpace(r, vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
 #endif
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
-    // 云层海拔处主光源透射率（与相机高度解耦）与云形状场归一化矩形（免片元逐像素查表）
+    // 云层海拔处主光源透射率（与相机高度解耦）、云形状场矩形与纯大气天光（与云天空盒烘焙同源，防自反馈）
     vCloudTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + CLOUDS_2D_HEIGHT, vLightDirection.y));
     vec2 invCloudBuf = 1.0 / vec2(textureSize(colortex1, 0));
     vCloudFieldUvRect = cloudFieldRect() * invCloudBuf.xyxy;
+    float cloudLutValid;
+    vCloudSkyAmbient = skyAmbientPureColor(cloudLutValid);
 #endif
     vHorizon = observerHorizonGeometry();
 

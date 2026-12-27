@@ -110,7 +110,7 @@ void main() {
     float lutValid;
     vSkyAmbient = skyAmbientColor(lutValid);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    float sunHeight = sin(sunAngle * TAU);
+    float sunHeight = normalize(viewToWorldDirection(sunPosition)).y;
     vDirectIrradiance = frameDirectIrradiance(sunHeight,
                                               normalize(viewToWorldDirection(moonPosition)).y);
     vDirectTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + max(cameraPosition.y, 1.0),

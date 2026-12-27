@@ -1,5 +1,5 @@
 // TAA / TAAU 解析 pass：结合历史缓冲 colortex3 与当前 colortex6 输出抗锯齿场景色，
-// 并将混合色与锚点线性深度写回 colortex3 供下帧重投影。
+// 并将混合色与中心线性深度写回 colortex3 供下帧重投影。
 // SR 超分接管时仅透传 colortex6（不可 discard），停止写入 colortex3。
 
 #include "/lib/common/globals/constants.glsl"
@@ -34,7 +34,7 @@ flat in float vExposureRatio; // 本帧曝光 / 上帧生效曝光，用于压�
 
 layout(location = 0) out vec4 outColor;   // colortex6：解析后的线性 HDR 场景颜色
 #ifndef SR_UPSCALE
-layout(location = 1) out vec4 outHistory; // colortex3：rgb = Reinhard 压缩域历史色，a = 锚点线性深度
+layout(location = 1) out vec4 outHistory; // colortex3：rgb = Reinhard 压缩域历史色，a = 中心线性深度
 #endif
 
 void main() {
@@ -44,18 +44,19 @@ void main() {
 #else
     vec3 historyColor;
     float historyDepth;
+    bool isSky;
     float debugValue;
     vec3 color = resolveTAA(
         vTexCoord, ivec2(gl_FragCoord.xy), vJitter, vInvExposure, vExposureRatio,
-        historyColor, historyDepth, debugValue
+        historyColor, historyDepth, isSky, debugValue
     );
 
 #if TAA_DEBUG_VIEW > 0
     // 诊断值写入 alpha，保持 RGB 不变以免干扰 bloom 与自动曝光
     outColor = vec4(color, debugValue);
 #else
-    // alpha 携带几何/天空标记（1=几何, 0=天空），供 final RCAS 跳过天空免再读 colortex3
-    outColor = vec4(color, historyDepth < TAA_DEPTH_SENTINEL * 0.999 ? 1.0 : 0.0);
+    // alpha 携带几何/天空标记（1=几何, 0=纯天空），供 final RCAS 跳过纯天空且防止树叶镂空孔洞闪烁
+    outColor = vec4(color, isSky ? 0.0 : 1.0);
 #endif
     outHistory = vec4(historyColor, historyDepth);
 #endif

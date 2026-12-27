@@ -108,6 +108,8 @@ float simplex2d(vec2 p) {
 vec2 taaJitterSample() {
 #ifdef SR_UPSCALE
     return SRJitterOffset;
+#elif defined(TAAU)
+    return TAA_JITTER_SAMPLES[frameCounter & 15] * TAA_JITTER_SCALE;
 #else
     return TAA_JITTER_SAMPLES[frameCounter & 7] * TAA_JITTER_SCALE;
 #endif

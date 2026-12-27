@@ -42,6 +42,7 @@ flat in vec3 vDirectTransmittance;
 #ifdef CLOUDS_2D
 flat in vec3 vCloudTransmittance;
 flat in vec4 vCloudFieldUvRect;
+flat in vec3 vCloudSkyAmbient;
 #endif
 flat in vec3 vSkyAmbient;
 flat in vec3 vSkyAmbientSun;
@@ -132,7 +133,7 @@ void main() {
         float cloudAlpha = 0.0;
 #ifdef CLOUDS_2D
         vec4 cloud = getPlanarCloudsWorld(skyDirWorld, vLightDirection,
-                                          vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
+                                          vDirectIrradiance, vCloudTransmittance, vCloudSkyAmbient,
                                           skyBase, vCloudFieldUvRect, true);
         cloudAlpha = cloud.a;
         color = mix(skyBase, cloud.rgb, cloudAlpha);
@@ -145,9 +146,11 @@ void main() {
         // 高亮盘面随光学厚度快速衰减，散射日晕可穿过薄云。
         float trans = 1.0 - cloudAlpha;
         float haloVis = trans * trans;
-        float diskVis = haloVis * haloVis;
-        diskVis *= diskVis;
-        diskVis *= diskVis;
+        float trans4 = haloVis * haloVis;
+        float trans8 = trans4 * trans4;
+        float daylight = smoothstep(0.10, 0.32, vSunDirection.y) * (1.0 - rainStrength);
+        float diskVis = trans8 * mix(trans8, haloVis, daylight);
+        haloVis = mix(haloVis, trans, 0.65 * daylight);
         color += sunDisk * diskVis + sunHalo * haloVis;
         float celestialVis = 1.0 - smoothstep(0.08, 0.50, cloudAlpha);
         celestialVis *= celestialVis;

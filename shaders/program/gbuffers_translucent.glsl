@@ -99,7 +99,7 @@ void main() {
     vSunDirection = normalize(viewToWorldDirection(sunPosition));
     vMoonDirection = normalize(viewToWorldDirection(moonPosition));
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    vDirectIrradiance = frameDirectIrradiance(sin(sunAngle * TAU), vMoonDirection.y);
+    vDirectIrradiance = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y);
     vDirectTransmittance = exp(-opticalDepthToSpace(EARTH_RADIUS + max(cameraPosition.y, 1.0),
                                                     vLightDirection.y) * DIRECT_TRANSMITTANCE_TAU_SCALE);
     vHorizon = observerHorizonGeometry();

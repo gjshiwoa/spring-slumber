@@ -1,4 +1,4 @@
-// 混合风浪湖面高度场与解析世界空间法线（仅片段阶段）：
+// 混合风浪湖面高度场与解析世界空间法线（顶点阶段预计算毛细演化相位，片段阶段求值高度与法线）：
 // 5 级非对称顺风涌浪（重力波色散 + 左右波群包络 + 3 级视差骨架）叠加 2 级各向异性噪声毛细风纹（3-tap 解析 C1 梯度），
 // 按方向频率足迹平方域带限，兼顾大风吹皱湖面质感、中远景波纹延续与极远防闪烁，并输出解析斜率能量占比与波峰因子。
 // 依赖：constants.glsl、uniforms.glsl；开启 WAVE_ROUGHNESS_MASK 时另需 utils/space.glsl。
@@ -119,7 +119,7 @@ float waterDirectionalFootprintSq(vec2 dir, float kOverTauSq, vec2 axisPerp, vec
     return kOverTauSq * (p0 * p0 + p1 * p1);
 }
 
-// 预计算前 4 级主涌方向足迹权重（供单步视差与法线求值共享，免重复计算与条件展开）。
+// 预计算前 3 级主涌方向足迹权重（供单步视差与法线求值共享，免重复计算与条件展开）。
 void waterPrecomputeSwellFpWeights(vec2 fpAxisPerp, vec2 fpAxisPara, out float fpW[WAVE_PARALLAX_OCTAVES]) {
     vec2 scaledPerp = fpAxisPerp * WAVE_FREQUENCY;
     vec2 scaledPara = fpAxisPara * WAVE_FREQUENCY;
@@ -160,7 +160,7 @@ vec3 waterNoiseHeightGradMorph(vec2 texelPos, vec2 cs) {
 }
 
 #ifdef WAVE_ROUGHNESS_MASK
-// 低频双层柔顺风斑遮罩：直接采样平滑 noisetex.ra（避开定向 B 通道），在平缓区与阵风起皱区之间自然渐变，
+// 低频双层柔顺风斑遮罩：直接采样平滑 noisetex.ra（避开高频鱼鳞 B 通道），在平缓区与阵风起皱区之间自然渐变，
 // 返回涌浪幅值倍率（[0.45, 1.12]），并输出毛细风纹倍率 capAmpScale（[0.30, 1.25]）、
 // 大尺度流线扭曲 macroWarp 与左右波群包络 packetEnv。
 float waterWaveRoughnessMask(vec2 pos, out float capAmpScale, out vec2 macroWarp, out vec2 packetEnv) {
@@ -191,8 +191,8 @@ float waterWaveRoughnessMask(vec2 pos, out float capAmpScale, out vec2 macroWarp
 }
 #endif
 
-// 各向异性足迹带限波高与解析高度梯度（前 4 级主涌，输出归一化高度 [0, 1] 与世界 XZ 梯度）。
-// 直接消费预计算的前 4 级足迹权重，免重复带限求值与条件分支。
+// 各向异性足迹带限波高与解析高度梯度（前 3 级主涌，输出归一化高度 [0, 1] 与世界 XZ 梯度）。
+// 直接消费预计算的前 3 级足迹权重，免重复带限求值与条件分支。
 float waterWaveHeightGradAniso(vec2 worldXz, vec2 packetEnv,
                                float fpWCache[WAVE_PARALLAX_OCTAVES],
                                out vec2 gradH) {

@@ -1,5 +1,5 @@
-// 水雾光照、水下方向散射雾与轻量水下阳光光柱（仅片段阶段，WATER_FOG 门控）。
-// 依赖：constants.glsl、uniforms.glsl、utils/color.glsl、utils/space.glsl、utils/noise.glsl。
+// 水雾光照、水下方向散射雾与焦散对齐水下体积光柱（仅片段阶段，WATER_FOG 门控）。
+// 依赖：constants.glsl、uniforms.glsl（光柱另需 CAUSTICS_3D_SAMPLER）、utils/color.glsl、utils/space.glsl、utils/noise.glsl。
 #ifndef LIB_WATER_FOG_GLSL
 #define LIB_WATER_FOG_GLSL
 
@@ -22,7 +22,7 @@ vec3 waterUwAbsorption() {
 
 // 雾色光照：太阳直射 + 天空环境 + 基础地板，按路径系数缩放。
 vec3 waterFogLitColor(vec3 fogBase, vec3 directIrradiance, vec3 skyAmbient, float sunScale, float skyScale, float brightness) {
-    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.70);
+    vec3 sunTint = mix(vec3(rgbToLuma(directIrradiance)), directIrradiance, 0.50);
     return fogBase * (sunTint * sunScale
                     + skyAmbient * skyScale
                     + MIN_AMBIENT) * brightness;
@@ -51,11 +51,8 @@ vec3 waterUnderwaterFogColor(vec3 dirWorld, vec3 lightDirWorld,
     float vertGrad = mix(WATER_UW_DEPTH_GRAD_DOWN, WATER_UW_DEPTH_GRAD_UP,
                          smoothstep(-0.75, 0.65, dirWorld.y));
 
-    // 沿 Snell 折射后的水下太阳方向求前向散射；开启体积光柱时收敛无阴影漫散光晕，避免冲灰背光轮廓
-    vec2 refractHoriz = lightDirWorld.xz / WATER_REFRAT_IOR;
-    float refractY = sqrt(max(1.0 - dot(refractHoriz, refractHoriz), 0.16));
-    vec3 refractSunW = vec3(refractHoriz.x, refractY, refractHoriz.y);
-    float cosTheta = clamp(dot(dirWorld, refractSunW), -1.0, 1.0);
+    // 沿主光源方向求前向散射（与日盘及体积光柱汇聚点一致）；开启体积光柱时收敛无阴影漫散光晕，避免冲灰背光轮廓
+    float cosTheta = clamp(dot(dirWorld, lightDirWorld), -1.0, 1.0);
     float phase = waterUwPhaseHG(cosTheta, WATER_UW_PHASE_G);
 #if defined(WATER_UW_GODRAYS) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
     float sunScale = WATER_UW_SUN_SCALE;
@@ -87,11 +84,8 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
         return vec3(0.0);
     }
 
-    vec2 refractHoriz = lightDirWorld.xz / WATER_REFRAT_IOR;
-    float refractY = sqrt(max(1.0 - dot(refractHoriz, refractHoriz), 0.16));
-    vec3 refractSunW = vec3(refractHoriz.x, refractY, refractHoriz.y);
-    vec2 refractSlope = refractHoriz / refractY;
-    float cosTheta = clamp(dot(viewDirW, refractSunW), -1.0, 1.0);
+    vec2 lightSlope = lightDirWorld.xz / max(lightDirWorld.y, CAUSTICS_PROJ_MIN_Y);
+    float cosTheta = clamp(dot(viewDirW, lightDirWorld), -1.0, 1.0);
     // 双层 Mie(HG) 相函数：宽瓣保侧视光柱层次，窄前向瓣经 C^∞ 软限幅拉出太阳方向高峰
     float phaseWide = waterUwPhaseHG(cosTheta, WATER_UW_GODRAYS_PHASE_G1);
     float phasePeakRaw = waterUwPhaseHG(cosTheta, WATER_UW_GODRAYS_PHASE_G2);
@@ -105,15 +99,15 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
     vec3 shadowOrigin = (shadowVP * vec4(eyeRelWorld, 1.0)).xyz;
     vec3 shadowDir = (shadowVP * vec4(viewDirW, 0.0)).xyz;
 
-    // 与 caustics.glsl 同源的 Snell 折射投影 + 90° 正交交叉涌浪层（消除风向主轴 SE/NW 方向的各向异性盲区）
+    // 与阴影射线和 caustics.glsl 严格同轴的主光源投影 + 90° 正交交叉层（消除单向波纹在侧视方向的各向异性盲区）
     vec2 driftMacro = CAUSTICS_WIND_DIR * (frameTimeCounter * CAUSTICS_DRIFT_SPEED);
-    vec2 eyeProj = eyeRelWorld.xz - (eyeRelWorld.y + cameraPosition.y) * refractSlope;
-    vec2 stepProj = viewDirW.xz - viewDirW.y * refractSlope;
+    vec2 eyeProj = eyeRelWorld.xz - (eyeRelWorld.y + cameraPosition.y) * lightSlope;
+    vec2 stepProj = viewDirW.xz - viewDirW.y * lightSlope;
     vec2 causticUvOrigin = fract(cameraPosition.xz / CAUSTICS_TILE_SIZE - driftMacro)
                          + eyeProj / CAUSTICS_TILE_SIZE;
     vec2 causticUvStep = stepProj / CAUSTICS_TILE_SIZE;
 
-    const float crossTile = CAUSTICS_TILE_SIZE * 1.45;
+    const float crossTile = CAUSTICS_TILE_SIZE * 0.87;
     vec2 camCross = vec2(-cameraPosition.z, cameraPosition.x);
     vec2 driftCross = vec2(-CAUSTICS_WIND_DIR.y, CAUSTICS_WIND_DIR.x)
                     * (frameTimeCounter * (CAUSTICS_DRIFT_SPEED * 0.72));
@@ -149,16 +143,19 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
             lit = textureLod(shadowtex1, vec3(spXY, spZ - 0.0002), 0.0);
         }
         if (lit > 1e-3) {
-            // 双正交 3D 焦散层干涉出立体光柱（既与海底焦散对齐，又保证全 360° 方位均有清晰光束）
+            // 解码 R8 sqrt 压缩的 3D 光学焦散，保留暗隙与亮丝凸对比并软限幅防单帧萤火虫
             float s1 = textureLod(CAUSTICS_3D_SAMPLER, vec3(causticUvOrigin + causticUvStep * t, zMacro), 0.0).r;
             float s2 = textureLod(CAUSTICS_3D_SAMPLER, vec3(crossUvOrigin   + crossUvStep   * t, zCross), 0.0).r;
-            float c1 = max(s1 - 0.31, 0.0) * (1.0 / 0.22);
-            float c2 = max(s2 - 0.31, 0.0) * (1.0 / 0.22);
-            float b1 = c1 / (0.45 + 0.25 * c1);
-            float b2 = c2 / (0.45 + 0.25 * c2);
-            float causticShaft = 0.03 + 0.65 * (b1 + b2) + 0.65 * (b1 * b2);
+            float i1 = s1 * s1 * CAUSTICS_TEX_MAX;
+            float i2 = s2 * s2 * CAUSTICS_TEX_MAX;
+            float p1 = max(i1 - 0.55, 0.0);
+            float p2 = max(i2 - 0.55, 0.0);
+            float b1 = (p1 * p1) / (1.0 + 0.28 * p1);
+            float b2 = (p2 * p2) / (1.0 + 0.28 * p2);
+            float prod = b1 * b2;
+            float causticShaft = 0.06 + 1.08 * (b1 + b2) + 0.32 * prod / (1.0 + 0.12 * prod);
             float uvFootprint = uvFootprintScale / oneMinusUCdf;
-            float shaft = mix(0.58, causticShaft, 1.0 / (1.0 + uvFootprint * 1.4));
+            float shaft = mix(0.63, causticShaft, 1.0 / (1.0 + uvFootprint * uvFootprint * 0.45));
             // 朝深海向下自然衰减，使靠近水面的顶光柱更清亮立体
             float depthAtten = exp(-max(-viewDirW.y * t, 0.0) * WATER_UW_GODRAYS_DEPTH_ATTEN);
             scatterSum += lit * shaft * depthAtten;

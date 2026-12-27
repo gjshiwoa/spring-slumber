@@ -19,12 +19,10 @@ vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
     float weight = focusIn * depthFade * distFade * rainFade * slopeFade;
     if (weight <= 1e-3) return vec3(1.0);
 
-    // 沿 Snell 折射后的水下太阳方向将海底位置投射到水平波面
-    vec2 refractHoriz = lightDirWorld.xz / WATER_REFRAT_IOR;
-    float refractY = sqrt(max(1.0 - dot(refractHoriz, refractHoriz), 0.16));
-    vec2 refractSlope = refractHoriz / refractY;
+    // 沿主光源方向将水下表面投射到水平波面（与阴影贴图射线及水下体积光柱严格平行同源对齐）
+    vec2 lightSlope = lightDirWorld.xz / max(lightDirWorld.y, CAUSTICS_PROJ_MIN_Y);
     float worldY = relativeWorldPos.y + cameraPosition.y;
-    vec2 projBase = relativeWorldPos.xz - worldY * refractSlope;
+    vec2 projBase = relativeWorldPos.xz - worldY * lightSlope;
 
     // 宏观大涌层（7.4 格平铺，约 1.15 格/秒连续顺风平移，大坐标先取小数保精度）
     vec2 driftMacro = CAUSTICS_WIND_DIR * (frameTimeCounter * CAUSTICS_DRIFT_SPEED);

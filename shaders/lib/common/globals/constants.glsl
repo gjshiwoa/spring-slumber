@@ -63,8 +63,11 @@ const int   SKYVIEW_LUT_W          = 200;
 const int   SKYVIEW_LUT_H          = 100; // 日 / 月上下半区各 200×100
 const int   SKYVIEW_LUT_ORIGIN_X   = SKYBOX_LUT_SIZE + 4;
 const int   AERIAL_LUT_ORIGIN_X    = SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W;
-const ivec2 EXPOSURE_TEXEL         = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 0);
+const ivec2 EXPOSURE_TEXEL          = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 0);
 const ivec2 PASS_ORDER_MARKER_TEXEL = ivec2(SKYVIEW_LUT_ORIGIN_X - 1, 0);
+const ivec2 AMBIENT_UP_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 1);
+const ivec2 AMBIENT_SUN_TEXEL       = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 2);
+const ivec2 AMBIENT_ANTI_TEXEL      = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 3);
 
 // Chapman r² 高斯密度散射模型（有效尺度高度 = H² / (2R)）
 const float EARTH_RADIUS                     = 6360e3;
@@ -82,12 +85,11 @@ const vec3  SOLAR_IRRADIANCE                 = vec3(218.0, 222.0, 226.0);
 const float SKY_RAYLEIGH_ALT_CORRECTION      = 10000.0; // 高空瑞利透射率海拔修正（米）
 const float DIRECT_TRANSMITTANCE_TAU_SCALE   = 0.56;    // 直射光 / 日盘光学深度缩放
 const float SKY_TWILIGHT_ART_STRENGTH        = 0.38;    // 晨昏玫瑰紫过渡艺术调色强度
-// Clear sunrise, linear RGB normalized to approximately unit luminance.
+// 晴晨专用调色板（线性 RGB，近似单位相对亮度；强度 0 回退普通晨昏）
 const float SKY_DAWN_STRENGTH   = 1.0;
 const vec3  SKY_DAWN_CORE       = vec3(1.80, 0.85, 0.11);
 const vec3  SKY_DAWN_AMBER      = vec3(2.74, 0.58, 0.055);
 const vec3  SKY_DAWN_SLATE      = vec3(0.51, 0.83, 1.42);
-const float SKY_DAWN_FOG_ZENITH = 0.032;
 const float SKY_DAWN_CLOUD_END  = 255000.0;
 
 const vec3  MOON_IRRADIANCE          = SOLAR_IRRADIANCE * vec3(0.871, 1.013, 1.228) * 5.0e-4;
@@ -137,10 +139,11 @@ const float SKY_AIRGLOW_RAIN_FADE = 0.65;
 const float SUN_DISK_SOFTEN     = 0.0015;
 // 太阳盘亮度定标
 #define SUN_DISK_BRIGHTNESS 450.0 // [150.0 300.0 450.0 700.0]
-const float SUN_DISK_RAIN_FADE  = 0.75;
-const float SUN_HALO_MAX_ANGLE  = 0.27;
-const float SUN_HALO_FADE_ANGLE = 0.105;
-const float SUN_HALO_RAIN_FADE  = 0.85;
+const float SUN_DISK_RAIN_FADE      = 1.0;
+const float SUN_HALO_MAX_ANGLE      = 0.27;
+const float SUN_HALO_FADE_ANGLE     = 0.105;
+const float SUN_HALO_RAIN_FADE      = 1.0;
+const float CELESTIAL_RAIN_FADE_END = 0.90; // 日月与日晕随雨势平滑归零的 rainStrength 上界
 
 // ---- 月亮盘与星盘 ----
 #define MOON_DISK
@@ -149,7 +152,7 @@ const float MOON_DISK_RADIUS     = 0.0188;
 const float MOON_DISK_SOFTEN     = 0.0015;
 // 月盘亮度定标
 #define MOON_DISK_BRIGHTNESS 250.0 // [125.0 250.0 500.0]
-const float MOON_DISK_RAIN_FADE  = 0.75;
+const float MOON_DISK_RAIN_FADE  = 1.0;
 #endif
 
 #define STARS
@@ -174,8 +177,6 @@ const float STARS_FADE_HIGH     = -0.05;
 #ifdef CLOUDS_2D
 // 云层模式：0 = 2.5D 立体双层，1 = 极速纯 2D
 #define CLOUDS_2D_STYLE 0 // [0 1]
-// 调试开关：1 = 开启下层 2.5D 立体积云，0 = 仅显示上层 2D 卷云
-#define CLOUDS_2D_CUMULUS_ENABLE 1
 const float CLOUDS_2D_HEIGHT            = 4000.0;
 const float CLOUDS_2D_THICKNESS         = 780.0;
 const float CLOUDS_2D_MAX_MARCH_LEN     = 2700.0;
@@ -394,14 +395,20 @@ const float TAAU_EDGE_CONTRAST_HIGH    = 0.25;
 const float TAAU_EDGE_CLIP_GAMMA       = 2.0;
 const float TAAU_CONFIDENCE_POWER      = 1.0;
 const float TAA_JITTER_SCALE           = 1.0;
-// Halton(2,3) 8 相位抖动表（±0.5 渲染纹素）
-const vec2 TAA_JITTER_SAMPLES[8] = vec2[8](
-    vec2( 0.0,    -0.16666667), vec2(-0.25,    0.16666667),
-    vec2( 0.25,   -0.38888889), vec2(-0.375,  -0.05555556),
-    vec2( 0.125,   0.27777778), vec2(-0.125,  -0.27777778),
-    vec2( 0.375,   0.05555556), vec2(-0.4375,  0.38888889)
+// Halton(2,3) 16 相位抖动表（±0.5 渲染纹素；原生 TAA 取前 8 相位，TAAU 用满 16 相位提升细镂空覆盖精度）
+const vec2 TAA_JITTER_SAMPLES[16] = vec2[16](
+    vec2( 0.0,      -0.16666667), vec2(-0.25,      0.16666667),
+    vec2( 0.25,     -0.38888889), vec2(-0.375,    -0.05555556),
+    vec2( 0.125,     0.27777778), vec2(-0.125,    -0.27777778),
+    vec2( 0.375,     0.05555556), vec2(-0.4375,    0.38888889),
+    vec2( 0.0625,   -0.46296296), vec2(-0.1875,   -0.12962963),
+    vec2( 0.3125,    0.20370370), vec2(-0.3125,   -0.35185185),
+    vec2( 0.1875,   -0.01851852), vec2(-0.0625,    0.31481481),
+    vec2( 0.4375,   -0.24074074), vec2(-0.46875,   0.09259259)
 );
 const float TAA_HISTORY_SHARPNESS   = 0.6;
+const float TAA_HIST_RING_LOW       = 0.45; // Catmull-Rom 历史抗振铃钳制起点（常规纹理零损失）
+const float TAA_HIST_RING_HIGH      = 0.75; // Catmull-Rom 历史抗振铃钳制终点
 const float TAA_CLIP_GAMMA          = 2.0;
 const float TAA_CLIP_DISTANCE_GAIN  = 5.0;
 const float TAA_OFFCENTER_REJECTION = 0.15;
@@ -417,8 +424,34 @@ const float TAA_DEPTH_SENTINEL      = 65504.0; // 半精度天空深度哨兵
 #ifdef TAAU
 // 渲染分辨率缩放比例 S
 #define RENDER_SCALE 0.7 // [0.5 0.6 0.7 0.8 0.9 1.0]
-const float TAAU_KERNEL_BIAS = 1.35; // 3x3 径向支撑，须在 [4/3, sqrt(2)) 内
-const float TAAU_BLEND_BASE  = 0.03;
+const float TAAU_KERNEL_BIAS           = 1.35;  // 3x3 径向支撑，须在 [4/3, sqrt(2)) 内
+const float TAAU_BLEND_BASE            = 0.03;
+// 极端高对比重建回退与 9-tap Top-3 孤立高亮噪点压制
+const float TAAU_RECON_CONTRAST_LOW    = 0.45;  // 高对比向正权双线性回退起点（保留常规纹理 Lanczos 锐度）
+const float TAAU_RECON_CONTRAST_HIGH   = 0.80;  // 高对比向正权双线性回退终点
+const float TAAU_FIREFLY1_LOW          = 0.18;  // 1 纹素孤立高亮噪点（max1-max2）起压阈值
+const float TAAU_FIREFLY1_HIGH         = 0.45;  // 1 纹素孤立高亮噪点满压阈值
+const float TAAU_FIREFLY1_PAD          = 0.02;  // 1 纹素孤立噪点压回次亮值之上的保留余量
+const float TAAU_FIREFLY2_LOW          = 0.25;  // 2 纹素细缝高亮尖峰（max1-max3）起压阈值
+const float TAAU_FIREFLY2_HIGH         = 0.55;  // 2 纹素细缝高亮尖峰满压阈值
+const float TAAU_FIREFLY2_PAD          = 0.06;  // 2 纹素细缝尖峰压回第三亮值之上的保留余量
+const float TAAU_FIREFLY2_STRENGTH     = 0.88;  // 2 纹素细缝尖峰压缩强度（保留微弱透光感）
+// 静止细镂空稳态保护与运动去拖影门控
+const float TAAU_FLICKER_CONTRAST_LOW  = 0.35;  // 高对比细镂空防闪烁起效对比度下限
+const float TAAU_FLICKER_CONTRAST_HIGH = 0.70;  // 高对比细镂空防闪烁满强对比度上限
+const float TAAU_FLICKER_DAMP_GAIN     = 1.5;   // 静止高对比细镂空混合权重衰减系数
+const float TAAU_FLICKER_JUMP_GAIN     = 2.2;   // 静止帧间亮度跳变抑制增益
+const float TAAU_STILL_MOTION_LOW      = 0.02;  // 纯静止像素速度门控下限（px/frame）
+const float TAAU_STILL_MOTION_HIGH     = 0.20;  // 纯静止像素速度门控上限（移动即恢复 100% 硬钳制与全额重置）
+const float TAAU_STILL_CAM_SQ_LOW      = 1e-6;  // 纯静止相机位移平方下限（0.001 格）
+const float TAAU_STILL_CAM_SQ_HIGH     = 1e-4;  // 纯静止相机位移平方上限（0.010 格，前进中心立即退出静止保护）
+const float TAAU_SUBPIXEL_CLAMP_MIN    = 0.20;  // 纯静止高对比细镂空软钳制下限
+const float TAAU_EDGE_DEPTH_RESET_MIN  = 0.35;  // 纯静止高对比边缘深度失配温和重置下限
+const float TAAU_MOTION_TIGHT_LOW      = 0.20;  // 运动收紧历史盒与抬升混合权重的速度起点（px/frame）
+const float TAAU_MOTION_TIGHT_HIGH     = 2.0;   // 运动收紧历史盒与抬升混合权重的速度终点（px/frame）
+const float TAAU_BLEND_MOTION_MAX      = 0.10;  // 常规区域运动混合权重上限（消除移动拖影）
+const float TAAU_BLEND_EDGE_MOTION_MAX = 0.055; // 极端高对比细镂空运动混合权重上限（兼顾去拖影与防闪）
+const float TAAU_BLEND_CLIP_MAX        = 0.16;  // 常规区域历史被显著裁剪时的快速刷新权重上限
 #endif
 
 // ---- SR 超分模组接管（由 superresolution.v3.json 注入宏驱动）----
@@ -442,6 +475,8 @@ const float SKY_AMBIENT_BRIGHTNESS      = 4.5;
 const float SKY_AMBIENT_MULTI_SCALE     = 0.62;
 const float SKY_AMBIENT_SUN_SIDE_SCALE  = 0.68;
 const float SKY_AMBIENT_ANTI_SIDE_SCALE = 0.78;
+const float SKY_AMBIENT_SIDE_SCALE      = 0.73; // 竖直面天空盒半球环境光对称标定（日 / 夜同权）
+const float SKY_AMBIENT_CLOUD_INFLUENCE = 0.80; // 云层天空盒融入场景环境光的物理权重
 const float SURFACE_AMBIENT_SUN_BOUNCE  = 0.015; // 地表环境光中的阳光间接反弹比重
 const vec3  DAY_SKY_AMBIENT             = vec3(6.4, 8.9, 17.6);     // LUT 无效时的回退天光
 const vec3  NIGHT_SKY_AMBIENT           = DAY_SKY_AMBIENT * 5.0e-4;
@@ -474,11 +509,11 @@ const float DIRECT_SKYLIGHT_GATE_EPS  = 1e-6;
 #define DIRECT_SPECULAR_STRENGTH 1.0 // [0.5 1.0 1.5]
 const float SPECULAR_ALPHA_MIN = 0.002;
 
-// 植被次表面散射（wrap 漫反射 + 薄片背光透射 + 阴影软化）
+// 植被次表面散射（弱化 cos(N, L) 让明暗以阴影主导，同时保留柔和背光梯度 + 轻度阴影软化）
 #define VEGETATION_SSS_STRENGTH 0.5 // [0.0 0.25 0.5 0.75 1.0]
-const float SSS_WRAP_MAX         = 2.0;
-const float SSS_BACKLIT_MAX      = 0.5;  // 薄片正逆光背透系数（随 VEGETATION_SSS_STRENGTH 线性缩放）
-const float SSS_UNDERWATER_SCALE = 0.7;  // 水下 SSS 增量柔和收敛（保留背光通透同时防泛荧光绿）
+const float SSS_BACK_NDL         = 0.62; // 软背光曲线在正背光处（ndl=-1）的相对受光比（向光 1.0 -> 正背光 0.62）
+const float SSS_FLAT_BLEND_MAX   = 0.95; // 满档位向软背光曲线的混合上限（不完全抹平，保留背光层次）
+const float SSS_UNDERWATER_SCALE = 0.65; // 水下混合收敛（保留背光通透同时防泛荧光绿）
 const float SSS_SOFT_RADIUS_MAX  = 1.0;
 
 // ---- 阴影贴图与水焦散 ----
@@ -533,6 +568,7 @@ const float CAUSTICS_DRIFT_SPEED      = 0.155;  // 宏观层顺风平移速率�
 const float CAUSTICS_FINE_DRIFT_SPEED = 0.250;  // 微观层顺风平移速率（平铺/秒，约 0.88 格/秒，与大涌自然错速）
 const float CAUSTICS_ANIM_SPEED       = 0.16;   // 32 帧共动色散形变速率（周/秒，零跳帧重影）
 const float CAUSTICS_TEX_MAX          = 7.0;    // R8 sqrt 编码解码峰值（与离线烘焙一致）
+const float CAUSTICS_PROJ_MIN_Y       = 0.20;   // 焦散与水下体积光柱共用的主光源投影最小垂向分量（防低日角拉伸奇异）
 const float CAUSTICS_DISPERSION       = 0.0040; // 真纹理 RGB 微色散 UV 偏移（浅滩显现、深水淡出）
 const float CAUSTICS_FOCUS_DEPTH      = 0.85;  // 浅水焦散由零渐聚至满强的水深（格）
 const float CAUSTICS_DEPTH_FADE       = 22.0;  // 深水焦散衰减特征水深（格）
@@ -584,10 +620,10 @@ const float WATER_MIST_VISIBILITY       = 11.5;
 const float WATER_FOG_TRANSMIT          = 0.65;
 const float WATER_CREST_SKY_MIN         = 0.88; // 波谷天光轻度自遮蔽下限（保持俯视自然不发条纹）
 const float WATER_CREST_SKY_MAX         = 1.08; // 波脊天光抬亮上限
-// 水体前向次表面散射（Water SSS，柔和前向散射并在高空俯视时衰减，避免俯视出现青绿亮条）
+// 水体前向次表面散射（Water SSS，柔和前向散射并在高空俯视与低日角掠射时衰减，避免青绿亮条）
 const float WATER_SSS_STRENGTH          = 0.0055;
 const float WATER_SSS_DISTORT           = 0.45;
-const float WATER_SSS_PHASE_G           = 0.25;
+const float WATER_SSS_PHASE_G           = 0.42;
 const float WATER_SSS_SUN_Y_SCALE       = 0.25;
 // 水下雾满强视距（格）
 #define WATER_UW_VISIBILITY 64.0 // [32.0 48.0 64.0 96.0 128.0]
@@ -654,10 +690,8 @@ const float WATER_DEJIT_MIN_UPNESS       = 0.5;  // 陡坡 / 瀑布跳过去抖�
 
 #define WAVE_PARALLAX
 #ifdef WAVE_PARALLAX
-const int   WAVE_PARALLAX_STEPS       = 1;    // 单步解析牛顿视差（默认波幅下近一步收敛，免循环双份展开）
 const float WAVE_PARALLAX_HEIGHT      = 0.36;
 const float WAVE_PARALLAX_AMP_SCALE   = 2.00;
-const float WAVE_PARALLAX_MAX_STEP    = 0.20;
 const float WAVE_PARALLAX_MAX_SHIFT   = 0.40;
 const float WAVE_PARALLAX_SHORE_DEPTH = 0.80; // 浅岸视差平滑收束水深，避免岸边错位
 const float WAVE_PARALLAX_ANGLE_LOW   = 0.06; // 极小掠角平滑收束视差位移（不影响波面法线）

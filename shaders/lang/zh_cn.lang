@@ -184,11 +184,10 @@ value.TONEMAP.1=Filmic
 value.TONEMAP.2=ACES
 value.TONEMAP.3=Hable
 value.TONEMAP.4=OpenDRT（默认）
-
 option.AGX_LOOK=AgX 风格
-option.AGX_LOOK.comment=仅在主世界晴晨使用 AgX 时生效。增强中间调色彩，让偏粉的晨光更接近金色。
+option.AGX_LOOK.comment=仅在主世界晴朗晨昏使用 AgX 时生效。增强中间调色彩，让偏粉的晨昏光更接近金色。
 value.AGX_LOOK.0=原始
-value.AGX_LOOK.1=晨光（默认）
+value.AGX_LOOK.1=晨昏（默认）
 option.COLOR_BRIGHTNESS=亮度
 option.COLOR_BRIGHTNESS.comment=tonemap 前线性域的简单色彩滤镜；1.0 为原始亮度。
 value.COLOR_BRIGHTNESS.0.6=大幅调暗

@@ -121,8 +121,9 @@ vec4 catmullRom5(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount) {
     return result / weightSum;
 }
 
-// 5-tap 锐化 Catmull-Rom 重采样（仅 RGB 通道，供 TAA 压缩域历史硬件双线性采样）
-vec3 catmullRom5Rgb(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount) {
+// 5-tap 锐化 Catmull-Rom 重采样（仅 RGB 通道，antiRingRange 控制极端高对比抗振铃钳制区间并输出亮度跨度）
+vec3 catmullRom5Rgb(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount,
+                    vec2 antiRingRange, out float outLumaSpan) {
     vec2 position = uv * texSize;
     vec2 centerPosition = floor(position - 0.5) + 0.5;
     vec2 f = position - centerPosition;
@@ -141,13 +142,27 @@ vec3 catmullRom5Rgb(sampler2D src, vec2 uv, vec2 texSize, float sharpenAmount) {
     vec2 tc0  = (centerPosition - 1.0) * invSize;
     vec2 tc3  = (centerPosition + 2.0) * invSize;
 
-    vec3 result = textureLod(src, vec2(tc12.x, tc0.y),  0.0).rgb * (w12.x * w0.y)
-                + textureLod(src, vec2(tc0.x,  tc12.y), 0.0).rgb * (w0.x  * w12.y)
-                + textureLod(src, vec2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y)
-                + textureLod(src, vec2(tc3.x,  tc12.y), 0.0).rgb * (w3.x  * w12.y)
-                + textureLod(src, vec2(tc12.x, tc3.y),  0.0).rgb * (w12.x * w3.y);
+    vec3 s0 = textureLod(src, vec2(tc12.x, tc0.y),  0.0).rgb;
+    vec3 s1 = textureLod(src, vec2(tc0.x,  tc12.y), 0.0).rgb;
+    vec3 s2 = textureLod(src, vec2(tc12.x, tc12.y), 0.0).rgb;
+    vec3 s3 = textureLod(src, vec2(tc3.x,  tc12.y), 0.0).rgb;
+    vec3 s4 = textureLod(src, vec2(tc12.x, tc3.y),  0.0).rgb;
+
+    vec3 result = s0 * (w12.x * w0.y)
+                + s1 * (w0.x  * w12.y)
+                + s2 * (w12.x * w12.y)
+                + s3 * (w3.x  * w12.y)
+                + s4 * (w12.x * w3.y);
     float weightSum = w12.x * (w0.y + w3.y) + w12.y;
-    return result / weightSum;
+
+    vec3 sharpened = result / weightSum;
+    vec3 tapLo = min(s2, min(min(s0, s1), min(s3, s4)));
+    vec3 tapHi = max(s2, max(max(s0, s1), max(s3, s4)));
+    vec3 span = tapHi - tapLo;
+    outLumaSpan = span.r * 0.25 + span.g * 0.5 + span.b * 0.25;
+    // 仅在极端高对比处启用 5-tap 抗振铃钳制，常规纹理保持完整 Catmull-Rom 锐度
+    float antiRing = smoothstep(antiRingRange.x, antiRingRange.y, outLumaSpan);
+    return mix(sharpened, clamp(sharpened, tapLo, tapHi), antiRing);
 }
 
 // RCAS 自适应锐化增益（AMD FidelityFX FSR1）：b/d/e/f/h 为 [0,1] 感知域上/左/中/右/下邻域

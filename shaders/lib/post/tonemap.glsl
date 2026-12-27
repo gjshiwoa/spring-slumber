@@ -1,5 +1,5 @@
 // Tonemap 算子族（AgX / Filmic / ACES / Hable / OpenDRT），统一输出 display-referred linear [0, 1]。
-// 依赖：constants.glsl、utils/color.glsl。
+// 依赖：constants.glsl、utils/color.glsl；OpenDRT 另需 uniforms.glsl（定义 OPENDRT_LUT），AgX 晨光风格另需 atmosphere.glsl。
 #ifndef LIB_TONEMAP_GLSL
 #define LIB_TONEMAP_GLSL
 
@@ -46,8 +46,7 @@ vec3 agxContrastCurve(vec3 normalizedLogColor) {
 }
 
 #if TONEMAP == 0 && AGX_LOOK == 1 && !defined(DIM_NO_ATMOSPHERE)
-// Work in the existing AgX inset HSV space before the outset matrix.
-// Keep the neutral axis and black/white endpoints fixed.
+// 在 outset 矩阵前的 AgX inset HSV 空间微调晴晨观感，保持中性灰轴与黑白端点不变。
 vec3 agxDawnLook(vec3 hsv, float strength) {
     float v = hsv.z;
     float mid = 4.0 * v * (1.0 - v);
@@ -140,25 +139,15 @@ vec3 Filmic(vec3 x) {
     return (X * (6.2 * X + 0.5)) / (X * (6.2 * X + 1.7) + 0.06);
 }
 
-// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable, 4 = OpenDRT）。
-// 出入口均钳非负，防止前置滤镜负通道或 ACES 暗部微弱负过冲破坏后续 gamma。
-vec3 applyTonemap(vec3 color) {
-    color = max(color, 0.0);
-#if TONEMAP == 1
-    return max(Filmic(color), 0.0);
-#elif TONEMAP == 2
-    return max(ACES(color), 0.0);
-#elif TONEMAP == 3
-    return max(Hable(color), 0.0);
-#elif TONEMAP == 4
-    // OpenDRT v1.1.0 by Jed Smith. Match the bake shaper and texel centers.
+#if TONEMAP == 4
+// OpenDRT v1.1.0（Jed Smith，GPLv3）64^3 3D LUT 查找，匹配烘焙对数整形与纹素中心。
+vec3 openDrt(vec3 color) {
     vec3 uvw = min(log2(1.0 + 64.0 * color) / 13.0, vec3(1.0));
     vec3 encoded = textureLod(colortex4, (63.0 * uvw + 0.5) / 64.0, 0.0).rgb;
     vec3 display = encoded * encoded;
 #ifndef DIM_NO_ATMOSPHERE
-    // Restore a little purity where the SDR shoulder lifts the blue channel
-    // of bright amber light. Neutral highlights and pale cloud tops pass through.
-    float phase = sunAngle > 0.5 ? sunAngle - 1.0 : sunAngle;
+    // SDR 肩部会抬升亮琥珀光的蓝通道，此处对晴朗晨昏亮暖色轻度恢复纯度；中性高光与浅云顶直通。
+    float phase = 0.25 - abs(fract(sunAngle + 0.25) - 0.5);
     float dawn = smoothstep(-0.006, 0.001, phase) * (1.0 - smoothstep(0.005, 0.021, phase))
                * (1.0 - rainStrength);
     vec2 ratio = color.gb / max(color.r, 1e-5);
@@ -170,6 +159,21 @@ vec3 applyTonemap(vec3 color) {
     display.b *= 1.0 - 0.96 * recover;
 #endif
     return display;
+}
+#endif
+
+// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable，4 = OpenDRT）。
+// 出入口均钳非负，防止前置滤镜负通道或 ACES 暗部微弱负过冲破坏后续 gamma。
+vec3 applyTonemap(vec3 color) {
+    color = max(color, 0.0);
+#if TONEMAP == 1
+    return max(Filmic(color), 0.0);
+#elif TONEMAP == 2
+    return max(ACES(color), 0.0);
+#elif TONEMAP == 3
+    return max(Hable(color), 0.0);
+#elif TONEMAP == 4
+    return openDrt(color);
 #else
     return agx(color);
 #endif

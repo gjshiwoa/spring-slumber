@@ -28,6 +28,18 @@ float targetExposure(float avgLum) {
     return clamp(AUTO_EXPOSURE_KEY_VALUE / max(avgLum, AUTO_EXPOSURE_BASE_LUMINANCE), 1e-7, 1e7);
 }
 
+// 晴晨户外目标曝光微调：暗前景占比较高时压低曝光保护亮空细节，初晓时抬升天空主导测光。
+float adjustDawnTargetExposure(float target, float phase, float dawn) {
+    float outdoor = smoothstep(90.0, 220.0, float(eyeBrightnessSmooth.y));
+    float daylight = smoothstep(0.0, 0.005, phase);
+    float exteriorDawn = dawn * outdoor * float(isEyeInWater == 0);
+    float protection = exteriorDawn * daylight;
+    target *= 1.0 - protection * mix(0.10, 0.44, smoothstep(0.08, 0.32, target));
+    float firstLight = smoothstep(-0.006, 0.001, phase) * (1.0 - smoothstep(0.005, 0.021, phase));
+    target *= 1.0 + 1.36 * exteriorDawn * firstLight / (1.0 + 5.0 * target);
+    return target;
+}
+
 // 曝光域指数时间适应；首帧或无效历史直接采用目标值。
 float adaptedExposure(float target) {
     float prev = texelFetch(colortex7, exposureTexel(), 0).r;

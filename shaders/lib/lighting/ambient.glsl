@@ -1,17 +1,24 @@
-// 帧级光照环境数据（方向性天空光、直射辐照度、地平线几何）与前向简单光照（含单 tap 硬阴影）
-// 依赖：uniforms.glsl、constants.glsl；片段阶段前向阴影另需 utils/space.glsl
+// 帧级光照环境数据（方向性天空盒环境光、纯大气天光、直射辐照度、地平线几何）与前向简单光照（含单 tap 硬阴影）
+// 依赖：uniforms.glsl、constants.glsl、utils/space.glsl
 #ifndef LIB_LIGHTING_AMBIENT_GLSL
 #define LIB_LIGHTING_AMBIENT_GLSL
 
-// 从 sky-view LUT 4 点求值方向性天空环境辐照度：skyUp（半球均值）、skySun（向阳侧）、skyAnti（背阳侧）
-// 同时通过天顶探针校验 LUT 有效性输出 lutValid（0/1），无效时回退昼夜常量
-void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
+// 仅基于 sky-view LUT 与夜空气辉的纯大气方向环境光（不含云层，供云层着色及 gutter 尚未就绪时回退）
+void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
 #ifdef END
     lutValid = 1.0;
     skyUp   = END_SKY_AMBIENT;
     skySun  = END_SKY_AMBIENT * 0.8;
     skyAnti = END_SKY_AMBIENT * 0.8;
+#elif defined(NETHER)
+    lutValid = 1.0;
+    vec3 netherAmb = PI * DIMENSION_SKY_COLOR;
+    skyUp   = netherAmb;
+    skySun  = netherAmb * 0.8;
+    skyAnti = netherAmb * 0.8;
 #else
+    float sunHeight = normalize(viewToWorldDirection(sunPosition)).y;
+
     // 天顶探针校验两半区有效性（使用 gaux4 别名以兼容 gbuffers 顶点阶段）
     vec4 skySunProbe  = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, SKYVIEW_LUT_H), 0);
     vec4 skyMoonProbe = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, 0), 0);
@@ -39,37 +46,93 @@ void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, ou
         vec3 pAnti = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, SKYVIEW_LUT_H + yAnti), 0).rgb, vec3(0.0))
                    + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  ySun),                  0).rgb, vec3(0.0));
 
+        // 同步 sky.glsl 的夜空大气气辉，保证无月黑夜露天环境光与夜空一致
+        if (sunHeight < SKY_AIRGLOW_SUN_MAX) {
+            float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunHeight);
+            float airglowScale = nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength);
+            pZen  += SKY_AIRGLOW_ZENITH * airglowScale;
+            pSun  += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(0.18)) * airglowScale;
+            pSide += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(0.44)) * airglowScale;
+            pAnti += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(0.25)) * airglowScale;
+        }
+
         float baseScale = SKY_AMBIENT_BRIGHTNESS * SKY_AMBIENT_MULTI_SCALE;
         skyUp   = (0.50 * pZen + 0.14 * pSun + 0.22 * pSide + 0.14 * pAnti) * baseScale;
         skySun  = (0.18 * pZen + 0.56 * pSun + 0.26 * pSide) * (baseScale * SKY_AMBIENT_SUN_SIDE_SCALE);
         skyAnti = (0.50 * pZen + 0.25 * pSide + 0.25 * pAnti) * (baseScale * SKY_AMBIENT_ANTI_SIDE_SCALE);
-    } else {
-        float dayFactor = smoothstep(-0.10, 0.25, sin(sunAngle * TAU));
-        vec3 fallback = mix(NIGHT_SKY_AMBIENT, DAY_SKY_AMBIENT, dayFactor);
-        skyUp   = fallback;
-        skySun  = fallback * 0.8;
-        skyAnti = fallback * 0.8;
-    }
 
-    // 雨天去饱和并柔化水平冷暖方向差
-    if (rainStrength > 0.0) {
-        skyUp   = mix(skyUp,   vec3(dot(skyUp,   vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
-        skySun  = mix(skySun,  vec3(dot(skySun,  vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
-        skyAnti = mix(skyAnti, vec3(dot(skyAnti, vec3(0.3333))) * SKY_RAIN_TINT, rainStrength);
-        float overcast = rainStrength * 0.7;
-        skySun  = mix(skySun,  skyUp * 0.82, overcast);
-        skyAnti = mix(skyAnti, skyUp * 0.78, overcast);
+        // sky-view LUT 已含完整雨天调制（去饱和 / SKY_RAIN_TINT / 压暗），此处仅柔化水平方向差避免双重偏色
+        if (rainStrength > 0.0) {
+            float overcast = rainStrength * 0.7;
+            skySun  = mix(skySun,  skyUp * SKY_AMBIENT_SIDE_SCALE, overcast);
+            skyAnti = mix(skyAnti, skyUp * SKY_AMBIENT_SIDE_SCALE, overcast);
+        }
+    } else {
+        float dayFactor = smoothstep(-0.10, 0.25, sunHeight);
+        vec3 fallback = mix(NIGHT_SKY_AMBIENT, DAY_SKY_AMBIENT, dayFactor);
+        if (rainStrength > 0.0) {
+            float lum = dot(fallback, vec3(0.2126, 0.7152, 0.0722));
+            fallback = mix(fallback, SKY_RAIN_TINT * lum, SKY_RAIN_DESAT * rainStrength)
+                     * (1.0 - (1.0 - SKY_RAIN_DARKEN) * rainStrength);
+        }
+        skyUp   = fallback;
+        skySun  = fallback * SKY_AMBIENT_SIDE_SCALE;
+        skyAnti = fallback * SKY_AMBIENT_SIDE_SCALE;
     }
 #endif
 }
 
-// 返回半球均值天空环境光（兼容单色调用方）
-vec3 skyAmbientColor(out float lutValid) {
+// 返回纯大气半球均值天光（不含云，供主天空云与云天空盒共用，杜绝云环境光自反馈）
+vec3 skyAmbientPureColor(out float lutValid) {
     vec3 skyUp;
     vec3 skySun;
     vec3 skyAnti;
-    skyAmbientDirectional(skyUp, skySun, skyAnti, lutValid);
+    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
     return skyUp;
+}
+
+// 场景方向性天空盒环境光：优先读取 colortex7 gutter 预烘焙的完整天空盒（大气 + 气辉 + 云）25 方向半球积分，
+// 降低全场景顶点读取开销；首帧未就绪时回退至纯大气 LUT 采样
+void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
+#if defined(END) || defined(NETHER)
+    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
+#else
+    vec4 bakedUp   = texelFetch(gaux4, AMBIENT_UP_TEXEL,   0);
+    vec4 bakedSun  = texelFetch(gaux4, AMBIENT_SUN_TEXEL,  0);
+    vec4 bakedAnti = texelFetch(gaux4, AMBIENT_ANTI_TEXEL, 0);
+    bool bakedValid = frameCounter > 1
+                   && abs(bakedUp.a   - SKYVIEW_LUT_VALID_MARKER) < 1e-3
+                   && abs(bakedSun.a  - SKYVIEW_LUT_VALID_MARKER) < 1e-3
+                   && abs(bakedAnti.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
+                   && all(lessThan(abs(bakedUp.rgb),   vec3(65000.0)))
+                   && all(lessThan(abs(bakedSun.rgb),  vec3(65000.0)))
+                   && all(lessThan(abs(bakedAnti.rgb), vec3(65000.0)));
+    if (bakedValid) {
+        lutValid = 1.0;
+        skyUp   = max(bakedUp.rgb,   vec3(0.0));
+        skySun  = max(bakedSun.rgb,  vec3(0.0));
+        skyAnti = max(bakedAnti.rgb, vec3(0.0));
+        return;
+    }
+    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
+#endif
+}
+
+// 返回场景半球均值天空盒环境光（单次 texelFetch 读取 gutter 预烘焙槽位，未就绪时回退纯大气天光）
+vec3 skyAmbientColor(out float lutValid) {
+#if defined(END) || defined(NETHER)
+    return skyAmbientPureColor(lutValid);
+#else
+    vec4 bakedUp = texelFetch(gaux4, AMBIENT_UP_TEXEL, 0);
+    bool bakedValid = frameCounter > 1
+                   && abs(bakedUp.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
+                   && all(lessThan(abs(bakedUp.rgb), vec3(65000.0)));
+    if (bakedValid) {
+        lutValid = 1.0;
+        return max(bakedUp.rgb, vec3(0.0));
+    }
+    return skyAmbientPureColor(lutValid);
+#endif
 }
 
 // 按太阳/月亮高度门控计算帧级直射辐照度（含雨天衰减）

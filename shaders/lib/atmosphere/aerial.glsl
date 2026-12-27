@@ -29,32 +29,53 @@ vec4 aerialLutTexel(ivec2 localPos, float observerRadius, vec3 horizon,
     vec3 dirLocal = skyViewLutLocalDirection(float(localPos.x) / float(AERIAL_LUT_W - 1),
                                              float(row) / float(AERIAL_LUT_H - 1),
                                              horizon);
+    // 与 skyRadianceAnalytic 对齐：地平线以下射线钳至切线防止 erfcx 负支溢出与俯视钻地，末档施加同步暗化
+    vec3 rayDir = dirLocal;
+    float belowDarken = 1.0;
+#ifdef SKY_CLAMP_TO_HORIZON
+    bool clampedToHorizon;
+    rayDir = clampDirectionToHorizon(observerRadius, dirLocal, clampedToHorizon);
+    if (clampedToHorizon && slice == AERIAL_LUT_SLICES - 1) {
+        float dipFade = smoothstep(0.0, SKY_BELOW_HORIZON_DEPTH, rayDir.y - dirLocal.y);
+        belowDarken = mix(1.0, SKY_BELOW_HORIZON_DARKEN, dipFade);
+    }
+#endif
     vec3 inscatter = vec3(0.0);
-    // 透射率与光源无关，取任一活动光源分支的带回结果即可
+    // 透射率与光源无关，取任一活动光源分支的带回结果；双光源均在地下时直接求路径消光
     vec3 transmittance = vec3(1.0);
+    bool hasTrans = false;
     if (sunDirection.y > SKY_LIGHT_MIN_HEIGHT) {
-        inscatter += atmosphericRadiance(origin, dirLocal, dirLocal, localSun,
+        inscatter += atmosphericRadiance(origin, rayDir, dirLocal, localSun,
                                          sunOpticalDepth, t, SOLAR_IRRADIANCE,
-                                         sunAmbientField, transmittance);
+                                         sunAmbientField, false, transmittance);
+        hasTrans = true;
     }
     if (moonDirection.y > SKY_LIGHT_MIN_HEIGHT) {
         vec3 transMoon;
-        inscatter += atmosphericRadiance(origin, dirLocal, dirLocal, localMoon,
+        inscatter += atmosphericRadiance(origin, rayDir, dirLocal, localMoon,
                                          moonOpticalDepth, t, MOON_IRRADIANCE,
-                                         moonAmbientField, transMoon);
-        if (sunDirection.y <= SKY_LIGHT_MIN_HEIGHT) transmittance = transMoon;
+                                         moonAmbientField, false, transMoon);
+        if (!hasTrans) {
+            transmittance = transMoon;
+            hasTrans = true;
+        }
     }
-    return vec4(applySkyRainModulation(inscatter * SKY_BRIGHTNESS, rainStrength), transmittance.g);
-}
-
-// 采样指定距离档的 aerial LUT（半纹素内缩防止跨档串色）
-vec4 aerialLutFetch(vec2 param, int slice) {
-    vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
-    vec2 localUv = vec2(lutParamToTexelCenter(param.x, float(AERIAL_LUT_W)),
-                        lutParamToTexelCenter(param.y, float(AERIAL_LUT_H)));
-    vec2 rectOrigin = vec2(float(AERIAL_LUT_ORIGIN_X), float(slice * AERIAL_LUT_H)) * texel;
-    vec2 rectSize = vec2(float(AERIAL_LUT_W), float(AERIAL_LUT_H)) * texel;
-    return textureLod(gaux4, rectOrigin + localUv * rectSize, 0.0);
+    if (!hasTrans) {
+        vec3 tauV = RAYLEIGH_SCATTERING_COEFFICIENTS * airMass(observerRadius, rayDir.y, t, RAYLEIGH_SCALE_HEIGHT)
+                  + MIE_EXTINCTION_COEFFICIENTS      * airMass(observerRadius, rayDir.y, t, MIE_SCALE_HEIGHT)
+                  + OZONE_EXTINCTION_COEFFICIENTS    * ozoneAirMass(observerRadius, rayDir.y, t);
+        transmittance = exp(-tauV);
+    }
+    vec3 finalScatter = applySkyRainModulation(inscatter * (SKY_BRIGHTNESS * belowDarken), rainStrength);
+    // 与 sky.glsl / fog.glsl 对齐夜空大气气辉，防止无月黑夜空气透视将远山压黑
+    if (sunDirection.y < SKY_AIRGLOW_SUN_MAX) {
+        float nightFade = 1.0 - smoothstep(SKY_AIRGLOW_SUN_MIN, SKY_AIRGLOW_SUN_MAX, sunDirection.y);
+        float elev = clamp(dirLocal.y, 0.0, 1.0);
+        vec3 airglow = mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev));
+        finalScatter += airglow * (nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength)
+                                   * (1.0 - transmittance.g));
+    }
+    return vec4(finalScatter, transmittance.g);
 }
 
 // 按世界方向与等效距离 tEff 采样 aerial LUT；统一单次参数计算与双档插值，静态 textureLod 从 6 条减至 3 条

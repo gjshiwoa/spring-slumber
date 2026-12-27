@@ -184,11 +184,10 @@ value.TONEMAP.1=Filmic
 value.TONEMAP.2=ACES
 value.TONEMAP.3=Hable
 value.TONEMAP.4=OpenDRT (Default)
-
 option.AGX_LOOK=AgX Look
-option.AGX_LOOK.comment=Only affects AgX at clear Overworld dawn. Enriches midtones and shifts peach highlights toward gold.
+option.AGX_LOOK.comment=Only affects AgX at clear Overworld dawn and dusk. Enriches midtones and shifts peach highlights toward gold.
 value.AGX_LOOK.0=Original
-value.AGX_LOOK.1=Dawn (Default)
+value.AGX_LOOK.1=Dawn & Dusk (Default)
 option.COLOR_BRIGHTNESS=Brightness
 option.COLOR_BRIGHTNESS.comment=Simple color filter applied before tonemapping. 1.0 leaves the image unchanged.
 value.COLOR_BRIGHTNESS.0.6=Much Darker

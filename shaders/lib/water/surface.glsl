@@ -113,7 +113,7 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
 #endif
     float capAmp = baseWaveAmp * capAmpScale;
 
-    // 统一预计算前 4 级主涌足迹权重，供单步视差与法线求值共享（消除 hasFpCache 分支与多步展开膨胀）。
+    // 统一预计算前 3 级主涌足迹权重，供单步视差与法线求值共享（消除 hasFpCache 分支与多步展开膨胀）。
     float fpWCache[WAVE_PARALLAX_OCTAVES];
     waterPrecomputeSwellFpWeights(waveFpPerpVec, waveFpParaVec, fpWCache);
 #ifdef WAVE_PARALLAX
@@ -219,20 +219,27 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
         vec3 transmit = exp(-(vec3(1.0) - fogBase) * deep * WATER_FOG_TRANSMIT);
         float mistFactor = 1.0 - exp(-deep / WATER_MIST_VISIBILITY);
 
-        // 水体前向次表面散射（Water SSS）：仅在低仰角逆光掠视浪尖时柔和透光，高空俯视自然收敛避免青绿条纹
+        // 水体前向次表面散射（Water SSS）：按阳光入射水体透射率收束日出/日落低仰角，
+        // 仅在掠视逆光浪尖柔和透光，俯视压平浪脊调制并对暖日光适度去色偏，避免日出青绿条纹
+        float sunCos = clamp(lightDirWorld.y, 0.0, 1.0);
+        float sunOmc = 1.0 - sunCos;
+        float sunOmc2 = sunOmc * sunOmc;
+        float sunEnter = sunCos * (1.0 - (WATER_F0 + (1.0 - WATER_F0) * (sunOmc2 * sunOmc2 * sunOmc)));
         vec3 normalSlope = normalW - faceNormalW * dot(normalW, faceNormalW);
         vec3 sssLight = normalize(vec3(lightDirWorld.x, lightDirWorld.y * WATER_SSS_SUN_Y_SCALE, lightDirWorld.z));
         vec3 sssDir = normalize(sssLight - normalSlope * WATER_SSS_DISTORT);
         float sssCos = clamp(dot(viewDirW, sssDir), -1.0, 1.0);
         float sssPhase = waterUwPhaseHG(sssCos, WATER_SSS_PHASE_G);
-        float sssGrazing = mix(0.18, 1.0, 1.0 - smoothstep(0.12, 0.62, abs(viewDirW.y)));
+        float grazing = 1.0 - smoothstep(0.10, 0.55, abs(viewDirW.y));
+        float sssGrazing = mix(0.06, 1.0, grazing);
         float crestShape = smoothstep(0.15, 0.90, waveCrest);
-        float sssCrest = mix(0.35, crestShape, clamp(waveAmp * 4.0, 0.0, 1.0));
-        float frontSlope = clamp(dot(normalSlope, -viewDirW) * 0.80, 0.0, 0.30);
+        float sssCrest = mix(0.45, crestShape, clamp(waveAmp * 4.0, 0.0, 1.0) * grazing);
+        float frontSlope = clamp(dot(normalSlope, -viewDirW) * 0.80, 0.0, 0.30) * grazing;
         float sssWave = clamp(0.20 + sssCrest * 0.55 + frontSlope, 0.0, 1.0);
         float sssDepth = smoothstep(0.30, 3.0, deep);
-        vec3 sssTint = mix(fogBase, vec3(0.08, 0.78, 0.74), 0.20);
-        vec3 sssAdd = sssTint * directIrradianceLit * (sssPhase * sssGrazing * sssWave * sssDepth * WATER_SSS_STRENGTH * clamp(lm.y, 0.0, 1.0));
+        vec3 sssTint = mix(fogBase, vec3(0.08, 0.66, 0.86), 0.20);
+        vec3 sssDirect = mix(vec3(rgbToLuma(directIrradianceLit)), directIrradianceLit, 0.35);
+        vec3 sssAdd = sssTint * sssDirect * (sunEnter * sssPhase * sssGrazing * sssWave * sssDepth * WATER_SSS_STRENGTH * clamp(lm.y, 0.0, 1.0));
 
         // 此时消费已就绪的 bgSampleRaw，完成吸收、散射与 SSS 合成
         color = mix(bgSampleRaw * (bgDecode * transmit), fogLit, mistFactor) + sssAdd;
@@ -312,8 +319,9 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     float skyDiskResolve = waveResolved * waveResolved;
     float skyDiskScale = mix(0.35, 1.0, skyDiskResolve);
 #ifndef DIM_NO_ATMOSPHERE
-    float dawn = clearDawnWeight() * smoothstep(0.0, 0.018, sunDirWorld.y);
-    skyDiskScale *= 1.0 - 0.96 * dawn;
+    // 晴朗晨昏低日角水面波光随太阳抬升同步天空 lowSun 退场，镜中日盘压暗已由 waterReflectedCelestialDisk 统一对齐主天空。
+    float dawn = clearDawnWeight() * smoothstep(0.0, 0.018, sunDirWorld.y)
+               * (1.0 - smoothstep(0.03, 0.12, sunDirWorld.y));
 #endif
     float skyCelestialVis = 1.0;
     if (!ssrHit || ssrConfidence < 1.0) {
@@ -364,16 +372,18 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
             float glint = pow(clamp(dot(reflDirW, lightDirWorld), 0.0, 1.0), effExp) * glintNorm;
             vec3 sparkle = directIrradianceLit * glint;
 #ifndef DIM_NO_ATMOSPHERE
-            // At grazing angles wave slopes spread the reflected sun mostly in elevation.
-            // Keep the cross-sun footprint narrow as distant ripples are filtered out.
+            // 掠角反射时波面斜率主要在仰角方向拉长太阳倒影；随太阳抬升由暖金平滑回归物理直射色。
             if (dawn > 0.0) {
                 float across = reflDirW.x * sunDirWorld.z - reflDirW.z * sunDirWorld.x;
                 float along = reflDirW.y - sunDirWorld.y;
                 float width = 0.00036 + 0.020 * filteredVar;
                 float streak = exp2(-across * across / width - along * along * 29.0)
                              * smoothstep(0.80, 0.98, dot(reflDirW.xz, sunDirWorld.xz));
-                float energy = dot(directIrradianceLit, vec3(0.2126, 0.7152, 0.0722));
-                sparkle = mix(sparkle, SKY_DAWN_AMBER * energy * (0.98 * streak + 0.045 * glint), dawn);
+                float energy = rgbToLuma(directIrradianceLit);
+                vec3 sunChroma = directIrradianceLit / max(energy, 1e-5);
+                vec3 dawnTint = mix(mix(SKY_DAWN_AMBER, SKY_DAWN_CORE, 0.55), sunChroma,
+                                    smoothstep(0.02, 0.09, sunDirWorld.y));
+                sparkle = mix(sparkle, dawnTint * energy * (0.98 * streak + 0.045 * glint), dawn);
             }
 #endif
             color += sparkle * glintGate;
