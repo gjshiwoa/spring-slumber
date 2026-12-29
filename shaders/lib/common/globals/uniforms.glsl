@@ -94,4 +94,17 @@ uniform mat4 vxModelViewInv;
 uniform int vxRenderDistance;
 #endif
 
+// ---- Distant Horizons 远景 LOD ----
+#ifdef DISTANT_HORIZONS
+uniform sampler2D dhDepthTex0;
+uniform sampler2D dhDepthTex1;
+uniform mat4 dhProjection;
+uniform mat4 dhProjectionInverse;
+uniform mat4 dhPreviousProjection;
+uniform float dhNearPlane;
+uniform float dhFarPlane;
+uniform int dhRenderDistance; // 单位：格（blocks）
+uniform int renderStage;
+#endif
+
 #endif

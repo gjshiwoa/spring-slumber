@@ -4,8 +4,8 @@
 Adapted 2026-12-26 from OpenDRT v1.1.0 by Jed Smith (GPLv3).
 https://github.com/jedypod/open-display-transform/blob/main/display-transforms/opendrt/OpenDRT.dctl
 Standard look, SDR 100 nit, 10 nit grey, D65, sRGB surround.
-Fixed linear Rec.709 input and output. The final shader handles sRGB encoding.
-The 13-stop log shaper and square-root storage are specific to this pack.
+Fixed linear Rec.709 input, encoded directly at gamma 1/2.2 so final skips pow.
+The 13-stop log shaper and gamma 1/2.2 storage are specific to this pack.
 """
 
 import numpy as np
@@ -114,9 +114,9 @@ rgb = np.where(rgb > 10 * k, rgb, k * np.logaddexp(0, rgb / k))
 y *= peak
 rgb *= (y * y / (y + tn_toe))[..., None]
 
-# Check neutral ramp before quantizing the square-root encoding.
+# Check neutral ramp before quantizing the gamma 1/2.2 encoding.
 assert np.isfinite(rgb).all()
 neutral = rgb[np.arange(64), np.arange(64), np.arange(64)]
 assert np.max(np.ptp(neutral, axis=1)) < 1e-5
 assert np.all(np.diff(neutral[:, 0]) > 0)
-np.rint(np.sqrt(rgb.clip(0, 1)) * 255).astype('uint8').tofile('shaders/textures/opendrt.dat')
+np.rint((rgb.clip(0, 1) ** (1.0 / 2.2)) * 255).astype('uint8').tofile('shaders/textures/opendrt.dat')

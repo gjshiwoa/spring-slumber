@@ -16,7 +16,7 @@ vec3 moonDirectionWorld() {
 
 // sky-view LUT 全区域矩形（colortex7 归一化坐标：xy=原点, zw=尺寸）
 vec4 skyViewLutRegionRect() {
-    vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
+    vec2 texel = 1.0 / vec2(viewWidth, viewHeight);
     vec2 origin = vec2(float(SKYVIEW_LUT_ORIGIN_X), 0.0) * texel;
     vec2 size = vec2(float(SKYVIEW_LUT_W), float(2 * SKYVIEW_LUT_H)) * texel;
     return vec4(origin, size);
@@ -106,11 +106,13 @@ float skyBoundaryWeight(float y, float top) {
     return (1.0 - smoothstep(0.0, top, y)) * (1.0 - clearDawnWeight());
 }
 
-// 边界雾最大距离（含 Voxy 远景视距，供 fog.glsl 与水面 SSR 命中雾共用）
+// 边界雾最大距离（含远景 LOD 视距，供水面 SSR 命中雾等消费）
 float boundaryFogDistance() {
     float boundaryDistance = max(far, 1.0);
 #ifdef VOXY
     boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
+#elif defined(DISTANT_HORIZONS)
+    boundaryDistance = max(boundaryDistance, float(dhRenderDistance));
 #endif
     return boundaryDistance;
 }
@@ -177,10 +179,7 @@ vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, v
     }
 
     float airglowScale = skyAirglowScale(sunDirWorld.y);
-    if (airglowScale > 0.0) {
-        float elev = clamp(dirWorld.y, 0.0, 1.0);
-        color += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev)) * airglowScale;
-    }
+    color += skyAirglowFromScale(dirWorld.y, airglowScale);
 
     outHorizonColor = vec3(0.0);
     if (needHorizon) {
@@ -195,10 +194,7 @@ vec3 getSkyAndHorizonWorld(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, v
         } else {
             outHorizonColor = fallbackSkyColor(fogDir, sunDirWorld);
         }
-        if (airglowScale > 0.0) {
-            float fogElev = clamp(fogY, 0.0, 1.0);
-            outHorizonColor += mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(fogElev)) * airglowScale;
-        }
+        outHorizonColor += skyAirglowFromScale(fogY, airglowScale);
     }
     return color;
 }
@@ -226,16 +222,17 @@ vec3 getSkyColor(vec3 dirView, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon
 
 #ifdef CLOUDS_2D
 
-// 云天空盒纹素坐标 -> 世界方向（八面体逆映射）
+// 云天空盒纹素坐标 -> 世界方向（上半球八面体逆映射，y >= 0）
 vec3 cloudSkyboxDir(ivec2 local) {
     vec2 oct = (vec2(local) + 0.5) / float(SKYBOX_LUT_SIZE);
-    return decodeOctahedral(oct);
+    return decodeHemiOctahedralY(oct);
 }
 
-// 按世界方向采样八面体云天空盒，返回未预乘 (rgb, alpha)
+// 按世界方向采样上半球八面体云天空盒，返回未预乘 (rgb, alpha)；地平线以下直接返回 0
 vec4 sampleCloudSkybox(vec3 dirWorld) {
+    if (dirWorld.y <= 0.0) return vec4(0.0);
     vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
-    vec2 oct = encodeOctahedral(dirWorld);
+    vec2 oct = encodeHemiOctahedralY(dirWorld);
     vec2 localUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
                         lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)));
     return textureLod(gaux4, localUv * vec2(float(SKYBOX_LUT_SIZE)) * texel, 0.0);
@@ -247,17 +244,41 @@ float celestialRainFactor(float fadeStrength) {
     return clamp(1.0 - fadeStrength * smoothstep(0.0, CELESTIAL_RAIN_FADE_END, rainStrength), 0.0, 1.0);
 }
 
+// 日/月盘与散射日晕雨天可见度（主天空与水面反射共用）
+float celestialDiskRainVis(float fadeStrength) {
+    float r = celestialRainFactor(fadeStrength);
+    float r2 = r * r;
+    return r2 * r2;
+}
+
+float celestialHaloRainVis(float fadeStrength) {
+    float r = celestialRainFactor(fadeStrength);
+    return r * r;
+}
+
+// 晨昏窄前向日晕调色与能量压暗（主天空与水面反射共用；能量跟 dawnMask 防晴转雨反冲变亮）
+vec3 applyDawnSunHaloGrade(vec3 halo, float dirY, float dawn, float dawnMask) {
+    if (dawnMask <= 0.0) return halo;
+    float haloEnergy = dot(halo, vec3(0.2126, 0.7152, 0.0722));
+    float lift = smoothstep(-0.005, 0.045, dirY);
+    vec3 dawnHaloTint = mix(vec3(1.0), SKY_DAWN_AMBER, dawn);
+    return mix(halo, dawnHaloTint * haloEnergy * (0.04 + 0.18 * lift), dawnMask);
+}
+
+// 太阳盘低仰角与晨昏压暗因子（主天空与水面反射共用）
+float sunDiskHorizonDim(float dirY, float dawnMask) {
+    float elevRamp = smoothstep(0.0, 0.32, max(dirY, 0.0));
+    return (0.025 + 0.975 * (elevRamp * elevRamp)) * (1.0 - 0.965 * dawnMask);
+}
+
 // 解析太阳盘与窄前向 Mie 日晕（1 - cos 域度量角距，地平线以下由行星求交裁切）
 vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld, out vec3 halo) {
     halo = vec3(0.0);
     if (sunDirWorld.y <= SKY_LIGHT_MIN_HEIGHT)
         return vec3(0.0);
 
-    float diskRain = celestialRainFactor(SUN_DISK_RAIN_FADE);
-    float haloRain = celestialRainFactor(SUN_HALO_RAIN_FADE);
-    float diskRain2 = diskRain * diskRain;
-    float diskRainVis = diskRain2 * diskRain2;
-    float haloRainVis = haloRain * haloRain;
+    float diskRainVis = celestialDiskRainVis(SUN_DISK_RAIN_FADE);
+    float haloRainVis = celestialHaloRainVis(SUN_HALO_RAIN_FADE);
     if (diskRainVis <= 0.0 && haloRainVis <= 0.0)
         return vec3(0.0);
 
@@ -291,13 +312,7 @@ vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld, out vec3 halo) {
         scatter.b = energyIntegralRatio(tauS.b, tauV.b);
         halo = SOLAR_IRRADIANCE * (MIE_SCATTERING_COEFFICIENTS * (mieAm * deltaPhase)) * scatter
                 * (SKY_BRIGHTNESS * edgeFade * horFade * haloRainVis);
-        // 日出前后令窄 Mie 日晕色度与地平线淡出与 LUT 对齐；能量压暗跟 dawnMask 防晴转雨反冲变亮
-        if (dawnMask > 0.0) {
-            float haloEnergy = dot(halo, vec3(0.2126, 0.7152, 0.0722));
-            float lift = smoothstep(-0.005, 0.045, dirWorld.y);
-            vec3 dawnHaloTint = mix(vec3(1.0), SKY_DAWN_AMBER, dawn);
-            halo = mix(halo, dawnHaloTint * haloEnergy * (0.04 + 0.18 * lift), dawnMask);
-        }
+        halo = applyDawnSunHaloGrade(halo, dirWorld.y, dawn, dawnMask);
     }
 
     // 太阳盘本体：低仰角按仰角压暗防自动曝光下 Bloom 过曝，晨昏压暗使用 dawnMask 保证晴转雨单调渐隐
@@ -307,8 +322,7 @@ vec3 getSunDiskWorld(vec3 dirWorld, vec3 sunDirWorld, out vec3 halo) {
         float disk = 1.0 - smoothstep(edgeInner, edgeOuter, d * (1.0 + 1.45 * dawnMask));
         vec3 transmittance = exp(-(dirWorld.y >= 0.0 ? tauV : opticalDepthToSpace(r, dirWorld.y))
                                  * DIRECT_TRANSMITTANCE_TAU_SCALE);
-        float elevRamp = smoothstep(0.0, 0.32, max(dirWorld.y, 0.0));
-        float horizonDim = (0.025 + 0.975 * (elevRamp * elevRamp)) * (1.0 - 0.965 * dawnMask);
+        float horizonDim = sunDiskHorizonDim(dirWorld.y, dawnMask);
         result += SOLAR_IRRADIANCE * transmittance * (SUN_DISK_BRIGHTNESS * horizonDim * disk * diskRainVis);
     }
     return result;
@@ -324,9 +338,7 @@ vec3 getSunDisk(vec3 dirView, vec3 sunDirWorld) {
 #ifdef MOON_DISK
 // 解析满月圆盘（地平线以下由行星求交裁切）
 vec3 getMoonDiskWorld(vec3 dirWorld, vec3 moonDirWorld) {
-    float moonRain = celestialRainFactor(MOON_DISK_RAIN_FADE);
-    float moonRain2 = moonRain * moonRain;
-    float moonRainVis = moonRain2 * moonRain2;
+    float moonRainVis = celestialDiskRainVis(MOON_DISK_RAIN_FADE);
     if (moonRainVis <= 0.0)
         return vec3(0.0);
 
@@ -469,22 +481,36 @@ vec4 skyboxAmbientBakeTexel(int slot, vec3 sunDirWorld, vec3 moonDirWorld, vec3 
     sunHoriz = sunHorizLen > 1e-4 ? (sunHoriz / sunHorizLen) : vec2(1.0, 0.0);
     vec2 sideHoriz = vec2(-sunHoriz.y, sunHoriz.x);
 
-    // 4 层仰角：天顶 1 点 + 高/中/低 3 环各 8 点（共 25 方向）
+    // 4 层仰角：天顶 1 点 + 高/中/低 3 环各 8 点（共 25 方向），预烘焙 sinT 与 8 方位三角常量免循环内 SFU
     const float ringY[4]     = float[4](1.0,  0.72, 0.42, 0.16);
+    const float ringSinT[4]  = float[4](0.0,  0.69397406, 0.90752410, 0.98711701);
     const float ringUpW[4]   = float[4](0.18, 0.36, 0.30, 0.16);
     const float ringSideW[4] = float[4](0.12, 0.28, 0.32, 0.28);
+    const vec2  azimDir[8]   = vec2[8](
+        vec2( 0.92387953,  0.38268343), vec2( 0.38268343,  0.92387953),
+        vec2(-0.38268343,  0.92387953), vec2(-0.92387953,  0.38268343),
+        vec2(-0.92387953, -0.38268343), vec2(-0.38268343, -0.92387953),
+        vec2( 0.38268343, -0.92387953), vec2( 0.92387953, -0.38268343)
+    );
 
-    vec3 accum = vec3(0.0);
-    float weightSum = 0.0;
-    for (int r = 0; r < 4; r++) {
+    // 天顶首点展开到循环外，内层固定 8 方位无条件分歧
+    vec3 zenRad = max(getSkyColorWorld(vec3(0.0, 1.0, 0.0), sunDirWorld, moonDirWorld, horizon, true), vec3(0.0));
+#ifdef CLOUDS_2D
+    vec4 zenCloud = sampleCloudSkybox(vec3(0.0, 1.0, 0.0));
+    zenRad = mix(zenRad, max(zenCloud.rgb, vec3(0.0)), clamp(zenCloud.a, 0.0, 1.0) * SKY_AMBIENT_CLOUD_INFLUENCE);
+#endif
+    float zenW = slot == 0 ? ringUpW[0] : (ringSideW[0] * 0.20);
+    vec3 accum = zenRad * zenW;
+    float weightSum = zenW;
+
+    for (int r = 1; r < 4; r++) {
         float y = ringY[r];
-        float sinT = sqrt(max(1.0 - y * y, 0.0));
-        int count = r == 0 ? 1 : 8;
-        float invCount = 1.0 / float(count);
-        for (int k = 0; k < count; k++) {
-            float phi = (float(k) + 0.5) * (TAU * 0.125);
-            float cosPhi = r == 0 ? 0.0 : cos(phi);
-            float sinPhi = r == 0 ? 0.0 : sin(phi);
+        float sinT = ringSinT[r];
+        float upW = ringUpW[r] * 0.125;
+        float sideBase = ringSideW[r] * 0.125;
+        for (int k = 0; k < 8; k++) {
+            float cosPhi = azimDir[k].x;
+            float sinPhi = azimDir[k].y;
             vec2 horiz = sunHoriz * cosPhi + sideHoriz * sinPhi;
             vec3 dir = vec3(horiz.x * sinT, y, horiz.y * sinT);
 
@@ -496,10 +522,10 @@ vec4 skyboxAmbientBakeTexel(int slot, vec3 sunDirWorld, vec3 moonDirWorld, vec3 
 
             float w;
             if (slot == 0) {
-                w = ringUpW[r] * invCount;
+                w = upW;
             } else {
                 float sideProj = slot == 1 ? max(cosPhi, 0.0) : max(-cosPhi, 0.0);
-                w = ringSideW[r] * invCount * (0.20 * y + 0.80 * sinT * sideProj);
+                w = sideBase * (0.20 * y + 0.80 * sinT * sideProj);
             }
             accum += rad * w;
             weightSum += w;

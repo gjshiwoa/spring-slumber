@@ -23,14 +23,12 @@ layout(location = 0) out vec4 outMaterial; // colortex4
 layout(location = 1) out vec4 outDetail;  // colortex5
 
 void main() {
-    // 导数须在 discard 和分支前计算
-    vec2 duv1 = dFdx(vTexCoord);
-    vec2 duv2 = dFdy(vTexCoord);
+    // 位置导数须在 discard 和分支前计算
     vec3 dp1 = dFdx(vViewPos);
     vec3 dp2 = dFdy(vViewPos);
 
     if (outsideRenderRegion()) discard;
-    vec4 color = sampleMaterialTexture(tex, vTexCoord, duv1, duv2) * vColor;
+    vec4 color = sampleMaterialTexture(tex, vTexCoord) * vColor;
     if (color.a < CUTOUT_REF) discard;
 
     vec4 previousMaterial = texelFetch(gaux1, ivec2(gl_FragCoord.xy), 0);

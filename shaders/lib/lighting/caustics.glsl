@@ -19,10 +19,13 @@ vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
     float weight = focusIn * depthFade * distFade * rainFade * slopeFade;
     if (weight <= 1e-3) return vec3(1.0);
 
-    // 沿主光源方向将水下表面投射到水平波面（与阴影贴图射线及水下体积光柱严格平行同源对齐）
-    vec2 lightSlope = lightDirWorld.xz / max(lightDirWorld.y, CAUSTICS_PROJ_MIN_Y);
-    float worldY = relativeWorldPos.y + cameraPosition.y;
-    vec2 projBase = relativeWorldPos.xz - worldY * lightSlope;
+    // 按斯涅尔定律沿水下折射光线将水底反投至真实水面交点（P_water.xz = P_bed.xz + waterDepth * R.xz / R.y）：
+    // 枢轴锚定于真实水面而非 y=0 平面，消除海拔放大引发的太阳转动横向伪漂移；
+    // 水下折射倾角受临界角自然约束（|R.xz/R.y| <= 1.134），免低日角拉伸与导数发散，
+    // 保证全天任意太阳角度与海拔下焦散均严格沿 CAUSTICS_WIND_DIR（垂直于长条纹/顺水流）流动。
+    const float n2Minus1 = WATER_REFRAT_IOR * WATER_REFRAT_IOR - 1.0;
+    vec2 refrSlope = lightDirWorld.xz * inversesqrt(n2Minus1 + lightDirWorld.y * lightDirWorld.y);
+    vec2 projBase = relativeWorldPos.xz + waterDepth * refrSlope;
 
     // 宏观大涌层（7.4 格平铺，约 1.15 格/秒连续顺风平移，大坐标先取小数保精度）
     vec2 driftMacro = CAUSTICS_WIND_DIR * (frameTimeCounter * CAUSTICS_DRIFT_SPEED);
@@ -40,30 +43,42 @@ vec3 waterCaustics(vec3 relativeWorldPos, vec3 lightDirWorld, vec3 normalWorld,
     float zMacro = fract(frameTimeCounter * CAUSTICS_ANIM_SPEED);
     float zFine  = fract(zMacro + 0.41);
 
-    // 宏观层沿日光水平方向施加微弱 RGB 色散偏移
-    float sunHorizLen = length(lightDirWorld.xz);
-    vec2 sunHorizDir = sunHorizLen > 1e-4 ? (lightDirWorld.xz / sunHorizLen) : vec2(0.7071, 0.7071);
+    // 宏观层沿日光水平方向施加微弱 RGB 色散偏移；深水/远距偏移低于 0.2 纹素时省去左右 2 次 3D 采样
     float dispScale = CAUSTICS_DISPERSION * focusIn * depthFade * distFade;
-    vec2 dispUv = sunHorizDir * dispScale;
+    float fineMix = 1.0 - smoothstep(14.0, 44.0, distWorld);
 
-    float sR = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro + dispUv, zMacro), 0.0).r;
-    float sG = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro,          zMacro), 0.0).r;
-    float sB = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro - dispUv, zMacro), 0.0).r;
-    float sFine = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvFine, zFine), 0.0).r;
+    float sR;
+    float sG;
+    float sB;
+    float sFine = 0.0;
+    if (dispScale > 0.0008) {
+        float sunHorizLen = length(lightDirWorld.xz);
+        vec2 sunHorizDir = sunHorizLen > 1e-4 ? (lightDirWorld.xz / sunHorizLen) : vec2(0.7071, 0.7071);
+        vec2 dispUv = sunHorizDir * dispScale;
+        sR = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro + dispUv, zMacro), 0.0).r;
+        sG = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro,          zMacro), 0.0).r;
+        sB = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro - dispUv, zMacro), 0.0).r;
+    } else {
+        sG = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvMacro, zMacro), 0.0).r;
+        sR = sG;
+        sB = sG;
+    }
+    if (fineMix > 1e-3) {
+        sFine = textureLod(CAUSTICS_3D_SAMPLER, vec3(uvFine, zFine), 0.0).r;
+    }
 
     // 解码 R8 sqrt 压缩曲线；远距平滑收敛细纹防闪烁，仅保留宏观大涌光弧
     vec3 macroI = vec3(sR, sG, sB);
     macroI = macroI * macroI * CAUSTICS_TEX_MAX;
     float fineRaw = sFine * sFine * CAUSTICS_TEX_MAX;
-    float fineMix = 1.0 - smoothstep(14.0, 44.0, distWorld);
     float fineI = mix(1.0, fineRaw, fineMix);
 
     // 双尺度光学干涉合成：宽亮弧与细亮丝自然交错、宽窄暗池层次分明
     vec3 combined = macroI * (0.43 + 0.43 * fineI) + vec3(0.14 * fineI);
 
-    // 全程 C^∞ 连续平滑对比曲线（无分段折点硬边）
+    // 全程 C^∞ 连续平滑对比曲线（1.0 / pow(1.08, e) = exp2(-log2(1.08) * e) 省去除法与额外 log2）
     float contrastExp = 0.85 + WATER_CAUSTICS_BOOST * 0.30;
-    vec3 shaped = pow(combined + vec3(0.08), vec3(contrastExp)) / pow(1.08, contrastExp);
+    vec3 shaped = pow(combined + vec3(0.08), vec3(contrastExp)) * exp2(-0.111031312 * contrastExp);
     vec3 causticPattern = (shaped + vec3(0.16)) / (0.95 + shaped * 0.21);
     return mix(vec3(1.0), causticPattern, weight);
 }

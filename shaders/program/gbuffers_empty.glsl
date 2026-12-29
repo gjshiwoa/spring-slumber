@@ -1,9 +1,13 @@
 // 空 gbuffer：丢弃全部几何，用于禁用对应渲染阶段。
+// 对齐主地形 DRAWBUFFERS:45 以共享 FBO，避免 skybasic/skytextured/clouds 触发多余 FBO/RenderPass 切换。
 
 // ================================ FRAGMENT ================================
 #ifdef STAGE_FRAGMENT
 
-/* DRAWBUFFERS:0 */
+/* DRAWBUFFERS:45 */
+
+layout(location = 0) out vec4 outMaterial;
+layout(location = 1) out vec4 outDetail;
 
 void main() {
     discard;

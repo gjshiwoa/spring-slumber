@@ -1,9 +1,13 @@
 // 轻量 TAA / TAAU：相位感知 3x3 重建、Top-3 孤立高亮噪点压制、曝光归一化 Reinhard-YCoCg 域累积与线性深度区间校验。
 // 依赖：constants.glsl、uniforms.glsl、utils/color.glsl、utils/filters.glsl、utils/space.glsl、utils/noise.glsl；
-// VOXY 另需 compat/voxy/scene.glsl。
+// 启用远景 LOD 时另需 compat/lod/scene.glsl。
 #ifndef LIB_POST_TAA_GLSL
 #define LIB_POST_TAA_GLSL
 #ifdef STAGE_FRAGMENT
+
+#if defined(DISTANT_HORIZONS) && !defined(VOXY) && !defined(SR_UPSCALE)
+#define TAA_DH_STABILITY
+#endif
 
 // 返回 xy = 最近邻渲染像素中心坐标，z = 最小原始深度；同步输出十字邻域内最远非天空原始深度与是否含天空。
 vec3 closestDepthCross(ivec2 pixel, float centerDepth, ivec2 resolution,
@@ -19,28 +23,38 @@ vec3 closestDepthCross(ivec2 pixel, float centerDepth, ivec2 resolution,
     float dU = texelFetch(depthtex0, ivec2(pixel.x, yU), 0).r;
     float dD = texelFetch(depthtex0, ivec2(pixel.x, yD), 0).r;
 
+    float minNeighbor = min(min(dR, dL), min(dU, dD));
     ivec2 closestPixel = pixel;
     float closestDepth = centerDepth;
-    if (dR < closestDepth) { closestPixel = ivec2(xR, pixel.y); closestDepth = dR; }
-    if (dL < closestDepth) { closestPixel = ivec2(xL, pixel.y); closestDepth = dL; }
-    if (dU < closestDepth) { closestPixel = ivec2(pixel.x, yU); closestDepth = dU; }
-    if (dD < closestDepth) { closestPixel = ivec2(pixel.x, yD); closestDepth = dD; }
+    if (minNeighbor < centerDepth) {
+        if (dR < closestDepth) { closestPixel = ivec2(xR, pixel.y); closestDepth = dR; }
+        if (dL < closestDepth) { closestPixel = ivec2(xL, pixel.y); closestDepth = dL; }
+        if (dU < closestDepth) { closestPixel = ivec2(pixel.x, yU); closestDepth = dU; }
+        if (dD < closestDepth) { closestPixel = ivec2(pixel.x, yD); closestDepth = dD; }
+    }
 
-    curHasSky = max(centerDepth, max(max(dR, dL), max(dU, dD))) >= 1.0;
-    farthestGeoDepth = centerDepth < 1.0 ? centerDepth : 0.0;
-    if (dR < 1.0) farthestGeoDepth = max(farthestGeoDepth, dR);
-    if (dL < 1.0) farthestGeoDepth = max(farthestGeoDepth, dL);
-    if (dU < 1.0) farthestGeoDepth = max(farthestGeoDepth, dU);
-    if (dD < 1.0) farthestGeoDepth = max(farthestGeoDepth, dD);
+    float maxDepth = max(centerDepth, max(max(dR, dL), max(dU, dD)));
+    curHasSky = maxDepth >= 1.0;
+    farthestGeoDepth = maxDepth;
+    if (curHasSky) {
+        farthestGeoDepth = centerDepth < 1.0 ? centerDepth : 0.0;
+        if (dR < 1.0) farthestGeoDepth = max(farthestGeoDepth, dR);
+        if (dL < 1.0) farthestGeoDepth = max(farthestGeoDepth, dL);
+        if (dU < 1.0) farthestGeoDepth = max(farthestGeoDepth, dU);
+        if (dD < 1.0) farthestGeoDepth = max(farthestGeoDepth, dD);
+    }
     return vec3(vec2(closestPixel) + 0.5, closestDepth);
 }
 
-#ifdef VOXY
+#ifdef LOD_ACTIVE
 // 十字邻域选取最近真实观察深度用于重投影，同时输出中心像素真实位置、最远几何线性深度与是否含天空。
-vec3 closestVoxyDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
-                           out vec3 anchorViewPos, out bool isSky, out bool isHand,
-                           out vec3 centerViewPos, out bool centerIsSky, out bool centerIsHand,
-                           out float farthestGeoLinearDepth, out bool curHasSky) {
+vec3 closestLodDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
+#ifdef TAA_DH_STABILITY
+                          out bool dhOnly,
+#endif
+                          out vec3 anchorViewPos, out bool isSky, out bool isHand,
+                          out vec3 centerViewPos, out bool centerIsSky, out bool centerIsHand,
+                          out float farthestGeoLinearDepth, out bool curHasSky) {
     ivec2 closestPixel = pixel;
     float closestDepth = 1.0;
     float closestDistance = 1e30;
@@ -51,6 +65,9 @@ vec3 closestVoxyDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
     centerIsHand = false;
     farthestGeoLinearDepth = 0.0;
     curHasSky = false;
+#ifdef TAA_DH_STABILITY
+    dhOnly = true;
+#endif
     for (int i = 0; i < 5; i++) {
         ivec2 tapPixel = i == 0 ? pixel : clamp(pixel + taaCrossOffsets[i - 1], ivec2(0), resolution - 1);
         vec2 bufferPx = vec2(tapPixel) + 0.5;
@@ -58,7 +75,10 @@ vec3 closestVoxyDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
         vec2 fullUv = applyInverseJitter(bufferPx / vec2(viewWidth, viewHeight), jitterUv);
         vec3 viewPos = screenToViewCanonical(fullUv, nativeDepth);
         bool lodSurface;
-        bool valid = voxyScenePosition(bufferPx, jitterUv, nativeDepth, true, viewPos, lodSurface);
+        bool valid = lodScenePosition(bufferPx, jitterUv, nativeDepth, true, viewPos, lodSurface);
+#ifdef TAA_DH_STABILITY
+        dhOnly = dhOnly && lodSurface;
+#endif
         bool hand = valid && !lodSurface && nativeDepth < TAA_HAND_DEPTH;
         float distance = valid ? (hand ? nativeDepth - 1.0 : -viewPos.z) : 1e30;
         if (!valid) curHasSky = true;
@@ -110,9 +130,9 @@ vec3 taaSampleHistoryBilinear(vec2 uv, float exposureRatio) {
 }
 
 // 几何历史 5-tap 硬件双线性锐化 Catmull-Rom 采样（极端高对比处抗振铃，并输出历史亮度跨度）。
-vec3 taaSampleHistoryCatmull5(vec2 uv, vec2 texSize, float exposureRatio, out float outHistContrast) {
+vec3 taaSampleHistoryCatmull5(vec2 uv, vec2 texSize, vec2 invSize, float exposureRatio, out float outHistContrast) {
     vec3 compressed = max(
-        catmullRom5Rgb(colortex3, uv, texSize, TAA_HISTORY_SHARPNESS,
+        catmullRom5Rgb(colortex3, uv, texSize, invSize, TAA_HISTORY_SHARPNESS,
                        vec2(TAA_HIST_RING_LOW, TAA_HIST_RING_HIGH), outHistContrast),
         vec3(0.0)
     );
@@ -128,24 +148,25 @@ struct TaaNeighborhood {
 #endif
 };
 
-// Lanczos2 多项式近似权重（无分支版，调用方保证 radiusSq < 4.0）。
+// Lanczos2 多项式近似权重（无分支因式分解版，调用方保证 radiusSq < 4.0）。
+// 代数恒等式：(1.5625*(0.4*r^2 - 1)^2 - 0.5625) * b^2 == (r^2 - 1) * b^3，其中 b = 0.25*r^2 - 1。
 float taaLanczosWeightUnchecked(float radiusSq) {
-    float a = 0.4 * radiusSq - 1.0;
     float b = 0.25 * radiusSq - 1.0;
-    return (1.5625 * a * a - 0.5625) * b * b;
+    return (radiusSq - 1.0) * (b * b * b);
 }
 
-// Lanczos2 多项式近似权重（支撑半径 2）。
+// Lanczos2 多项式近似权重（支撑半径 2，r^2 >= 4 时 b 钳零免分支）。
 float taaLanczosWeight(float radiusSq) {
-    if (radiusSq >= 4.0) return 0.0;
-    return taaLanczosWeightUnchecked(radiusSq);
+    float b = min(0.25 * radiusSq - 1.0, 0.0);
+    return (radiusSq - 1.0) * (b * b * b);
 }
 
 #ifdef TAAU
 struct TaaReconstruction {
     vec3 color;
     float weight;
-    vec3 top3; // 九点最高三档亮度 (max1 >= max2 >= max3)，用于无拖影识别 1~2 纹素孤立高亮噪点
+    float max1; // 邻域最高亮度（与 rawHi.x 同源复用）
+    vec2 top23; // 邻域次高与第三高亮度 (max2 >= max3)，与 max1 共同识别 1~2 纹素孤立高亮噪点
 #ifndef TAA_FIXED_BLEND
     float maxPositive;
     float sumPositive;
@@ -156,36 +177,42 @@ struct TaaReconstruction {
 #endif
 };
 
-// 无分支维护九点最高三档亮度 (max1 >= max2 >= max3)。
-void taaPushTop3(float y, inout vec3 top3) {
-    float a = max(top3.x, y);
-    float b = min(top3.x, y);
-    float c = max(top3.y, b);
-    float d = min(top3.y, b);
-    top3 = vec3(a, c, max(top3.z, d));
-}
-
-// 将单个外侧重建样本折叠进 Lanczos 累加器与相位连续边界，控制活跃寄存器峰值。
-void taaFoldOuterTap(vec3 rawColor, float radiusSq, float invExposure,
-                     vec3 anchorMean, float boundWeight,
-                     inout TaaReconstruction acc, inout TaaNeighborhood stats) {
-    vec3 color = taaRgbToWorking(rawColor, invExposure);
-    float weight = taaLanczosWeight(radiusSq);
-    taaPushTop3(color.x, acc.top3);
-#ifdef TAAU_HISTORY_RAW_BOUNDS
-    acc.rawLo = min(acc.rawLo, color);
-    acc.rawHi = max(acc.rawHi, color);
-#endif
-    acc.color += color * weight;
-    acc.weight += weight;
+// 成对折叠两个轴向外侧样本（raw1 沿 Y、raw3 沿 X）：按已排好序的 (pairHi, pairLo) 同步更新 top3 与原始盒，
+// 并按各自轴向 boundWeightA / boundWeightB 更新相位连续包围盒，单批完成 6-tap 重建。
+void taaFoldOuterAxial(vec3 rawA, float rSqA, float boundWeightA,
+                       vec3 rawB, float rSqB, float boundWeightB,
+                       float invExposure, vec3 anchorMean,
+                       inout TaaReconstruction acc, inout TaaNeighborhood stats) {
+    vec3 cA = taaRgbToWorking(rawA, invExposure);
+    vec3 cB = taaRgbToWorking(rawB, invExposure);
+    float wA = taaLanczosWeight(rSqA);
+    float wB = taaLanczosWeight(rSqB);
+    acc.color += cA * wA + cB * wB;
+    acc.weight += wA + wB;
 #ifndef TAA_FIXED_BLEND
-    float positiveWeight = max(weight, 0.0);
-    acc.maxPositive = max(acc.maxPositive, positiveWeight);
-    acc.sumPositive += positiveWeight;
+    float pA = max(wA, 0.0);
+    float pB = max(wB, 0.0);
+    acc.maxPositive = max(acc.maxPositive, max(pA, pB));
+    acc.sumPositive += pA + pB;
 #endif
-    vec3 boundColor = mix(anchorMean, color, boundWeight);
-    stats.lo = min(stats.lo, boundColor);
-    stats.hi = max(stats.hi, boundColor);
+    vec3 pairLo = min(cA, cB);
+    vec3 pairHi = max(cA, cB);
+
+    float prevMax1 = acc.max1;
+    acc.max1 = max(prevMax1, pairHi.x);
+    float b1 = min(prevMax1, pairHi.x);
+    float m2 = max(acc.top23.x, b1);
+    float m3 = max(acc.top23.y, min(acc.top23.x, b1));
+    acc.top23 = vec2(max(m2, pairLo.x), max(m3, min(m2, pairLo.x)));
+
+#ifdef TAAU_HISTORY_RAW_BOUNDS
+    acc.rawLo = min(acc.rawLo, pairLo);
+    acc.rawHi = vec3(acc.max1, max(acc.rawHi.yz, pairHi.yz));
+#endif
+    vec3 boundA = mix(anchorMean, cA, boundWeightA);
+    vec3 boundB = mix(anchorMean, cB, boundWeightB);
+    stats.lo = min(stats.lo, min(boundA, boundB));
+    stats.hi = max(stats.hi, max(boundA, boundB));
 }
 
 // 仅当负瓣导致非法负 RGB 时重投影回非负域，绝大多数像素直通免除除法。
@@ -242,8 +269,12 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isS
     vec3 c01 = taaRgbToWorking(texelFetch(colortex6, ivec2(x0, yP), 0).rgb, invExposure);
     vec3 c11 = taaRgbToWorking(texelFetch(colortex6, ivec2(xP, yP), 0).rgb, invExposure);
 
-    stats.lo = min(min(c00, c10), min(c01, c11));
-    stats.hi = max(max(c00, c10), max(c01, c11));
+    vec3 lo0 = min(c00, c10);
+    vec3 hi0 = max(c00, c10);
+    vec3 lo1 = min(c01, c11);
+    vec3 hi1 = max(c01, c11);
+    stats.lo = min(lo0, lo1);
+    stats.hi = max(hi0, hi1);
     vec2 bilerpT = abs(phase);
     vec3 anchorMean = mix(mix(c00, c10, bilerpT.x), mix(c01, c11, bilerpT.x), bilerpT.y);
 
@@ -269,12 +300,11 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isS
         TaaReconstruction acc;
         acc.color = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
         acc.weight = w00 + w10 + w01 + w11;
-        // 3 元素直接排序初始化 top3（比连续 3 次 push 省去 9 次 min/max），再压入第 4 个内侧样本。
-        float tHi01 = max(c00.x, c10.x);
-        float tLo01 = min(c00.x, c10.x);
-        float tMid  = max(tLo01, c01.x);
-        acc.top3 = vec3(max(tHi01, tMid), min(tHi01, tMid), min(tLo01, c01.x));
-        taaPushTop3(c11.x, acc.top3);
+        // 复用内侧成对极值初始化 top3：仅 5 次 FMNMX 得出 (max1, max2, max3)
+        acc.max1 = stats.hi.x;
+        float b1 = min(hi0.x, hi1.x);
+        float loMax = max(lo0.x, lo1.x);
+        acc.top23 = vec2(max(b1, loMax), max(min(b1, loMax), stats.lo.x));
 #ifndef TAA_FIXED_BLEND
         float p00 = max(w00, 0.0);
         float p10 = max(w10, 0.0);
@@ -288,20 +318,15 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isS
         acc.rawHi = stats.hi;
 #endif
 
-        // 分两批并行拉取外侧 5 tap（3+2），兼顾纹理延迟隐藏与低寄存器峰值。
+        // 6-tap 轴向 Lanczos2 重建：2x2 内核 + 2 个主轴负瓣 (x0, yM) / (xM, y0)；
+        // 省略微弱对角负瓣（r^2 偏大且 ~40% 像素权重为 0），单批 2-tap 并行拉取兼顾锐度、低带宽与低寄存器峰值。
         int xM = clamp(centerPixel.x - toward.x, 0, maxPixel.x);
         int yM = clamp(centerPixel.y - toward.y, 0, maxPixel.y);
-        vec3 raw0 = texelFetch(colortex6, ivec2(xM, yM), 0).rgb;
-        vec3 raw1 = texelFetch(colortex6, ivec2(x0, yM), 0).rgb;
-        vec3 raw2 = texelFetch(colortex6, ivec2(xP, yM), 0).rgb;
-        taaFoldOuterTap(raw0, dx2.x + dy2.x, invExposure, anchorMean, boundX * boundY, acc, stats);
-        taaFoldOuterTap(raw1, dx2.y + dy2.x, invExposure, anchorMean, boundY,          acc, stats);
-        taaFoldOuterTap(raw2, dx2.z + dy2.x, invExposure, anchorMean, boundY,          acc, stats);
-
-        vec3 raw3 = texelFetch(colortex6, ivec2(xM, y0), 0).rgb;
-        vec3 raw4 = texelFetch(colortex6, ivec2(xM, yP), 0).rgb;
-        taaFoldOuterTap(raw3, dx2.x + dy2.y, invExposure, anchorMean, boundX,          acc, stats);
-        taaFoldOuterTap(raw4, dx2.x + dy2.z, invExposure, anchorMean, boundX,          acc, stats);
+        vec3 rawY = texelFetch(colortex6, ivec2(x0, yM), 0).rgb;
+        vec3 rawX = texelFetch(colortex6, ivec2(xM, y0), 0).rgb;
+        taaFoldOuterAxial(rawY, dx2.y + dy2.x, boundY,
+                          rawX, dx2.x + dy2.y, boundX,
+                          invExposure, anchorMean, acc, stats);
 
 #ifdef TAA_FIXED_BLEND
         confidence = 1.0;
@@ -313,7 +338,7 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isS
         current = taaSanitizeWorkingColor(clamp(current, stats.lo, stats.hi));
 #ifdef TAAU_HISTORY_RAW_BOUNDS
         float rawContrast = acc.rawHi.x - acc.rawLo.x;
-        // 静止用原始九点盒保细镂空稳定；移动时收紧至相位连续盒，大幅压缩运动轮廓拖影带。
+        // 静止用原始八点盒保细镂空稳定；移动时收紧至相位连续盒，大幅压缩运动轮廓拖影带。
         stats.lo = mix(acc.rawLo, stats.lo, motionTight);
         stats.hi = mix(acc.rawHi, stats.hi, motionTight);
 #else
@@ -321,7 +346,7 @@ vec3 taaReconstruct(vec2 position, ivec2 resolution, float invExposure, bool isS
 #endif
         float reconContrast = smoothstep(TAAU_RECON_CONTRAST_LOW, TAAU_RECON_CONTRAST_HIGH, rawContrast);
         current = mix(current, anchorMean, reconContrast);
-        taaSuppressFirefly(acc.top3, current, stats);
+        taaSuppressFirefly(vec3(acc.max1, acc.top23), current, stats);
     }
 #ifdef TAAU_HISTORY_BOUND_SLACK
     float boundContrast = smoothstep(TAAU_EDGE_CONTRAST_LOW, TAAU_EDGE_CONTRAST_HIGH,
@@ -385,9 +410,17 @@ float taaDepthRangeTolerance(float expectedLinearDepth) {
 }
 
 // 线性观察深度区间校验：中心 1-tap 快速路径 + 未命中时并行 4 十字采样与当前十字对称轮廓兜底（含天空-镂空交界）。
+// 非 LOD 路径将最远几何深度的线性化除法延迟至中心未命中分支，90%+ 命中像素免除除法开销。
 float taaHistoryDepthRangeConfidence(vec2 historyUV, vec2 viewSize,
                                      float expectedLinearDepth, bool isSky,
-                                     float curMinPrevDepth, float curMaxPrevDepth,
+                                     float curMinPrevDepth,
+#ifdef LOD_ACTIVE
+                                     float curMaxPrevDepth,
+#else
+                                     float farthestGeoDepth, float closestDepth,
+                                     float anchorLinearDepth, float geoDepthShift,
+                                     float projC, float projD,
+#endif
                                      bool curHasGeo, bool curHasSky, bool isHand) {
     const float skyThreshold = TAA_DEPTH_SENTINEL * 0.999;
     ivec2 maxPixel = ivec2(viewSize) - 1;
@@ -417,6 +450,15 @@ float taaHistoryDepthRangeConfidence(vec2 historyUV, vec2 viewSize,
         texelFetch(colortex3, ivec2(centerPixel.x, yU), 0).a,
         texelFetch(colortex3, ivec2(centerPixel.x, yD), 0).a
     );
+
+#ifndef LOD_ACTIVE
+    float farthestGeoLinearDepth = farthestGeoDepth > 0.0
+        ? (farthestGeoDepth == closestDepth ? anchorLinearDepth
+           : min(projD / (farthestGeoDepth * 2.0 - 1.0 + projC), TAA_DEPTH_SENTINEL * 0.99))
+        : 0.0;
+    float curMaxPrevDepth = (curHasGeo && !isHand && farthestGeoLinearDepth > 0.0)
+        ? max(farthestGeoLinearDepth + geoDepthShift, 0.0) : expectedLinearDepth;
+#endif
 
     bool centerValid = centerDepth > 0.0 && centerDepth < skyThreshold;
     if (isSky) {
@@ -511,6 +553,11 @@ vec3 taaRectifyHistory(vec3 history, TaaNeighborhood stats, float motion,
 
 // TAA / TAAU 主解析入口，输出线性 RGB、压缩域历史 RGB、本帧中心深度、纯天空标记与可选诊断标量。
 vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float exposureRatio,
+                mat3 currToPrevRot, vec3 currToPrevTrans, vec3 currToPrevHandTrans,
+                vec2 invViewSize, vec2 projInvXY,
+#ifdef TAAU
+                float stillScale,
+#endif
                 out vec3 outHistoryColor, out float outHistoryDepth, out bool outIsSky, out float debugValue) {
     debugValue = 0.0;
 #if TAA_DEBUG_VIEW == 2
@@ -518,23 +565,32 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #endif
     vec2 viewSize = vec2(viewWidth, viewHeight);
 #ifdef TAAU
-    vec2 renderResF = floor(viewSize * EFFECTIVE_RENDER_SCALE + 0.5);
-    ivec2 renderRes = ivec2(renderResF);
+    ivec2 renderRes = ivec2(floor(renderRegionSize() + 0.5));
     // 补偿完整光栅 jitter 定位源像素；先选真实深度样本再对锚点去抖。
+#ifdef VOXY
+    vec2 sourcePosition = uv * vec2(renderRes) + jitterUV * viewSize;
+#else
     vec2 sourcePosition = uv * viewSize * EFFECTIVE_RENDER_SCALE + jitterUV * viewSize;
+#endif
     ivec2 renderPixel = clamp(ivec2(floor(sourcePosition)), ivec2(0), renderRes - 1);
 #else
     ivec2 renderRes = ivec2(viewSize);
     ivec2 renderPixel = pixel;
 #endif
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     vec3 anchorViewPos, centerViewPos;
     bool isSky, isHand, centerIsSky, centerIsHand, curHasSky;
     float farthestGeoLinearDepth;
-    vec3 closest = closestVoxyDepthCross(renderPixel, renderRes, jitterUV,
-                                         anchorViewPos, isSky, isHand,
-                                         centerViewPos, centerIsSky, centerIsHand,
-                                         farthestGeoLinearDepth, curHasSky);
+#ifdef TAA_DH_STABILITY
+    bool dhOnly;
+#endif
+    vec3 closest = closestLodDepthCross(renderPixel, renderRes, jitterUV,
+#ifdef TAA_DH_STABILITY
+                                        dhOnly,
+#endif
+                                        anchorViewPos, isSky, isHand,
+                                        centerViewPos, centerIsSky, centerIsHand,
+                                        farthestGeoLinearDepth, curHasSky);
     bool centerMatchesClosest = !centerIsSky && !isSky && abs(centerViewPos.z - anchorViewPos.z) <= 1e-4;
 #else
     float centerDepth = texelFetch(depthtex0, renderPixel, 0).r;
@@ -549,73 +605,94 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #endif
     // 纯天空标记沿用 5-tap 全天空判定，避免树叶镂空孔洞在 final RCAS 开关间逐帧跳变。
     outIsSky = isSky;
-    // 紧跟深度查询完成重投影，避免 closest / anchorViewPos 跨过重建阶段占用寄存器。
-    vec2 anchorUV = applyInverseJitter(closest.xy / viewSize, jitterUV);
-#ifndef VOXY
-    vec3 anchorViewPos = screenToViewCanonical(anchorUV, closest.z);
-#endif
+    // 紧跟深度查询完成重投影与历史深度校验，使相关中间量在进入高寄存器开销的重建前全部释放。
+    vec2 anchorUV = applyInverseJitter(closest.xy * invViewSize, jitterUV);
+#ifdef LOD_ACTIVE
     float anchorLinearDepth = isSky ? TAA_DEPTH_SENTINEL : min(-anchorViewPos.z, TAA_DEPTH_SENTINEL * 0.99);
-#ifdef VOXY
     float centerLinearDepth = centerIsSky ? TAA_DEPTH_SENTINEL : min(-centerViewPos.z, TAA_DEPTH_SENTINEL * 0.99);
 #else
     float projC = gbufferProjection[2].z;
     float projD = gbufferProjection[3].z;
-    float centerLinearDepth = centerIsSky ? TAA_DEPTH_SENTINEL
-                            : (centerMatchesClosest ? anchorLinearDepth
-                               : min(projD / (centerDepth * 2.0 - 1.0 + projC), TAA_DEPTH_SENTINEL * 0.99));
-    float farthestGeoLinearDepth = farthestGeoDepth > 0.0
-                                 ? (farthestGeoDepth == closest.z ? anchorLinearDepth
-                                    : min(projD / (farthestGeoDepth * 2.0 - 1.0 + projC), TAA_DEPTH_SENTINEL * 0.99))
-                                 : 0.0;
+    float anchorDist = projD / (closest.z * 2.0 - 1.0 + projC);
+    vec3 anchorViewPos = vec3((anchorUV * 2.0 - 1.0) * projInvXY * anchorDist, -anchorDist);
+    float anchorLinearDepth = isSky ? TAA_DEPTH_SENTINEL : min(anchorDist, TAA_DEPTH_SENTINEL * 0.99);
+    float rawCenterDist = centerIsSky ? TAA_DEPTH_SENTINEL
+                        : (centerMatchesClosest ? anchorDist
+                           : projD / (centerDepth * 2.0 - 1.0 + projC));
+    float centerLinearDepth = centerIsSky ? TAA_DEPTH_SENTINEL : min(rawCenterDist, TAA_DEPTH_SENTINEL * 0.99);
 #endif
     // 历史深度写中心未膨胀真实线性深度，避免细镂空水草被十字膨胀撑宽后在下一帧误触发深度拒绝。
     outHistoryDepth = centerLinearDepth;
 
-    // 顺序两次 mat3*vec3 + 典则投影：无额外 varying 压力，且在无标量单元的老核显/老卡上同样省去一半乘加。
-    vec3 cameraDelta = cameraPosition - previousCameraPosition;
-    vec3 relWorld = mat3(gbufferModelViewInverse) * anchorViewPos
-                  + (isSky ? vec3(0.0) : gbufferModelViewInverse[3].xyz + (isHand ? vec3(0.0) : cameraDelta));
-    vec3 prevView = mat3(gbufferPreviousModelView) * relWorld
-                  + (isSky ? vec3(0.0) : gbufferPreviousModelView[3].xyz);
+    // 复用顶点着色器预合成的仿射变换：片元仅需一次 mat3*vec3（9 FMA）。
+    vec3 prevView = currToPrevRot * anchorViewPos
+                  + (isSky ? vec3(0.0) : (isHand ? currToPrevHandTrans : currToPrevTrans));
     float prevClipW = -prevView.z;
     vec2 prevClipXY = vec2(gbufferPreviousProjection[0].x, gbufferPreviousProjection[1].y) * prevView.xy
                     + gbufferPreviousProjection[2].xy * prevView.z;
     vec2 previousUV = prevClipXY / max(prevClipW, 1e-5) * 0.5 + 0.5;
     vec2 velocity = anchorUV - previousUV;
     vec2 historyUV = uv - velocity;
-    bool invalid = prevClipW <= 0.0 || any(lessThan(historyUV, vec2(0.0))) || any(greaterThan(historyUV, vec2(1.0)));
+    bool invalid = frameCounter == 0 || prevClipW <= 0.0
+                || any(lessThan(historyUV, vec2(0.0)))
+                || any(greaterThan(historyUV, vec2(1.0)));
 
-#ifdef TAAU_DEPTH_RANGE_CLIP
-    float expectedLinearDepth;
-    if (centerIsSky) {
-        expectedLinearDepth = TAA_DEPTH_SENTINEL;
-    } else if (centerMatchesClosest) {
-        expectedLinearDepth = -prevView.z;
-    } else {
-#ifndef VOXY
-        vec3 centerViewPos = screenToViewCanonical(applyInverseJitter((vec2(renderPixel) + 0.5) / viewSize, jitterUV), centerDepth);
+#ifdef TAA_DH_STABILITY
+    float blocksPerPixel = 2.0 * anchorLinearDepth * abs(projInvXY.y) / float(renderRes.y);
+    float parallaxPx = length(currToPrevTrans) / max(blocksPerPixel, 1e-4);
+    float dhCoverage = dhOnly ? smoothstep(0.18, 0.85, blocksPerPixel) : 0.0;
 #endif
-        vec3 centerRelWorld = mat3(gbufferModelViewInverse) * centerViewPos
-                            + gbufferModelViewInverse[3].xyz
-                            + (centerIsHand ? vec3(0.0) : cameraDelta);
-        expectedLinearDepth = -(dot(vec3(gbufferPreviousModelView[0].z,
-                                         gbufferPreviousModelView[1].z,
-                                         gbufferPreviousModelView[2].z), centerRelWorld)
-                              + gbufferPreviousModelView[3].z);
+    float depthConf = 1.0;
+#ifdef TAAU_DEPTH_RANGE_CLIP
+    if (!invalid) {
+        float expectedLinearDepth;
+        if (centerIsSky) {
+            expectedLinearDepth = TAA_DEPTH_SENTINEL;
+        } else if (centerMatchesClosest) {
+            expectedLinearDepth = -prevView.z;
+        } else {
+#ifndef LOD_ACTIVE
+            // 复用已求出的 rawCenterDist 与 projInvXY 构造中心观察坐标，省去 3 次冗余除法。
+            vec2 centerUv = applyInverseJitter((vec2(renderPixel) + 0.5) * invViewSize, jitterUV);
+            vec3 centerViewPos = vec3((centerUv * 2.0 - 1.0) * projInvXY * rawCenterDist, -rawCenterDist);
+#endif
+            vec3 prevRotRowZ = vec3(currToPrevRot[0].z, currToPrevRot[1].z, currToPrevRot[2].z);
+            expectedLinearDepth = -(dot(prevRotRowZ, centerViewPos)
+                                  + (centerIsHand ? currToPrevHandTrans.z : currToPrevTrans.z));
+        }
+        float geoDepthShift = (isSky || isHand) ? 0.0 : (-prevView.z - anchorLinearDepth);
+        float curMinPrevDepth = (isSky || isHand) ? expectedLinearDepth : max(-prevView.z, 0.0);
+#ifdef LOD_ACTIVE
+        float curMaxPrevDepth = (!isSky && !isHand && farthestGeoLinearDepth > 0.0)
+                              ? max(farthestGeoLinearDepth + geoDepthShift, 0.0) : expectedLinearDepth;
+        depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, centerIsSky,
+                                                   curMinPrevDepth, curMaxPrevDepth, !isSky, curHasSky, isHand);
+#ifdef TAA_DH_STABILITY
+        // 细面与其背后的山坡交替覆盖时，仅在两层相对视差不足半个像素时缓和深度重置。
+        if (depthConf == 0.0 && dhCoverage > 0.0 && expectedLinearDepth > 0.0) {
+            ivec2 prevPixel = min(ivec2(historyUV * viewSize), ivec2(viewSize) - 1);
+            float prevDepth = texelFetch(colortex3, prevPixel, 0).a;
+            if (prevDepth > 0.0 && prevDepth < TAA_DEPTH_SENTINEL * 0.999) {
+                float gap = abs(prevDepth - expectedLinearDepth) / min(prevDepth, expectedLinearDepth);
+                depthConf = 0.95 * dhCoverage * (1.0 - smoothstep(0.08, 0.30, gap))
+                          * (1.0 - smoothstep(0.1, 0.5, gap * parallaxPx));
+            }
+        }
+#endif
+#else
+        depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, centerIsSky,
+                                                   curMinPrevDepth, farthestGeoDepth, closest.z,
+                                                   anchorLinearDepth, geoDepthShift, projC, projD,
+                                                   !isSky, curHasSky, isHand);
+#endif
     }
-    float geoDepthShift = (isSky || isHand) ? 0.0 : (-prevView.z - anchorLinearDepth);
-    float curMinPrevDepth = (isSky || isHand) ? expectedLinearDepth : max(-prevView.z, 0.0);
-    float curMaxPrevDepth = (!isSky && !isHand && farthestGeoLinearDepth > 0.0)
-                          ? max(farthestGeoLinearDepth + geoDepthShift, 0.0) : expectedLinearDepth;
 #endif
 
 #if !defined(TAA_FIXED_BLEND) || defined(TAAU)
     float velocityPx = length(velocity * viewSize);
 #endif
 #ifdef TAAU
-    // 同时检查像素速度与相机位移平方（免 sqrt）：前进时即便屏幕中心 velocityPx≈0 也立即退出静止保护。
-    float cameraMoved = smoothstep(TAAU_STILL_CAM_SQ_LOW, TAAU_STILL_CAM_SQ_HIGH, dot(cameraDelta, cameraDelta));
-    float still = (1.0 - smoothstep(TAAU_STILL_MOTION_LOW, TAAU_STILL_MOTION_HIGH, velocityPx)) * (1.0 - cameraMoved);
+    float still = (1.0 - smoothstep(TAAU_STILL_MOTION_LOW, TAAU_STILL_MOTION_HIGH, velocityPx)) * stillScale;
     float motionTight = smoothstep(TAAU_MOTION_TIGHT_LOW, TAAU_MOTION_TIGHT_HIGH, velocityPx);
 #endif
 
@@ -624,22 +701,17 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #ifdef TAAU
     vec3 current = taaReconstruct(sourcePosition, renderRes, invExposure, isSky, motionTight, stats, upsampleConfidence);
     float localContrast = stats.hi.x - stats.lo.x;
-    float localHighContrast = smoothstep(TAAU_FLICKER_CONTRAST_LOW, TAAU_FLICKER_CONTRAST_HIGH, localContrast);
 #else
     // 原生分辨率直接复用中心样本，靠多相位抖动实现时间抗锯齿。
     vec3 current;
     stats = taaCrossStatistics(renderPixel, renderRes, invExposure, current);
 #endif
-    if (invalid || frameCounter == 0) return taaFinishWorkingColor(current, invExposure, outHistoryColor);
+    if (invalid) return taaFinishWorkingColor(current, invExposure, outHistoryColor);
 
-    float depthConf = 1.0;
-#ifdef TAAU_DEPTH_RANGE_CLIP
-    depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, centerIsSky,
-                                               curMinPrevDepth, curMaxPrevDepth, !isSky, curHasSky, isHand);
-#if TAA_DEBUG_VIEW < 3
+#if defined(TAAU_DEPTH_RANGE_CLIP) && TAA_DEBUG_VIEW < 3
     // 移动或低对比区域深度完全失配时直接采用当前帧（blend == 1.0）；仅纯静止高对比细镂空保留温和重置。
 #ifdef TAAU
-    if (depthConf <= 0.0 && localHighContrast * still <= 0.0) {
+    if (depthConf <= 0.0 && (still <= 0.0 || localContrast <= TAAU_FLICKER_CONTRAST_LOW)) {
 #else
     if (depthConf <= 0.0) {
 #endif
@@ -651,14 +723,13 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
         return taaFinishWorkingColor(current, invExposure, outHistoryColor);
     }
 #endif
-#endif
 #ifndef TAA_FIXED_BLEND
     float motion = smoothstep(TAA_MOTION_LOW, TAA_MOTION_HIGH, velocityPx);
 #endif
     float histContrast = 0.0;
     vec3 history;
     if (isSky) history = taaSampleHistoryBilinear(historyUV, exposureRatio);
-    else history = taaSampleHistoryCatmull5(historyUV, viewSize, exposureRatio, histContrast);
+    else history = taaSampleHistoryCatmull5(historyUV, viewSize, invViewSize, exposureRatio, histContrast);
 #if TAA_DEBUG_VIEW == 3 || TAA_DEBUG_VIEW == 4
     vec3 unrectifiedHistory = history;
 #endif
@@ -671,6 +742,14 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
     float clipDistance;
     vec3 rectifiedHistory = taaRectifyHistory(history, stats, motion, clipDistance);
 #endif
+#ifdef TAA_DH_STABILITY
+    // 远景细面可能在某个抖动相位完全漏采，此时即使邻域对比度为零也要保留历史。
+    // 仅十字全为 DH 且深度匹配时放宽，快速平移或大幅颜色突变仍使用原裁剪。
+    float dhTrust = dhCoverage * depthConf
+                  * (1.0 - smoothstep(0.5, 2.0, parallaxPx))
+                  * (1.0 - smoothstep(0.18, 0.45, abs(history.x - rectifiedHistory.x)));
+    rectifiedHistory = mix(rectifiedHistory, history, 0.95 * dhTrust);
+#endif
 #ifdef TAAU
     float edgeContrast = smoothstep(TAAU_FLICKER_CONTRAST_LOW, TAAU_FLICKER_CONTRAST_HIGH,
                                     max(localContrast, histContrast));
@@ -682,15 +761,10 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
     history = mix(history, rectifiedHistory, clampWeight);
     // 裁剪加速刷新避开纯静止高对比细镂空（避免与软钳制冲突引发回闪）。
     float clipBoost = smoothstep(0.02, 0.15, histClipDelta) * (1.0 - edgeContrast * still);
+    float blendBase = TAAU_BLEND_BASE;
 #else
     history = rectifiedHistory;
-#endif
-#ifdef TAAU
-    float blendBase = TAAU_BLEND_BASE;
-    float depthResetBlend = mix(1.0, TAAU_EDGE_DEPTH_RESET_MIN, localHighContrast * still);
-#else
     float blendBase = TAA_BLEND_BASE;
-    const float depthResetBlend = 1.0;
 #endif
 #ifdef TAA_FIXED_BLEND
 #ifdef TAAU
@@ -704,7 +778,15 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #endif
 #ifdef TAAU_DEPTH_RANGE_CLIP
     // 深度失配时默认立即采用当前帧；仅纯静止极端高对比细镂空边缘使用温和重置下限防单帧闪白。
-    blend = mix(blend, depthResetBlend, 1.0 - depthConf);
+    if (depthConf < 1.0) {
+#ifdef TAAU
+        float localHighContrast = smoothstep(TAAU_FLICKER_CONTRAST_LOW, TAAU_FLICKER_CONTRAST_HIGH, localContrast);
+        float depthResetBlend = mix(1.0, TAAU_EDGE_DEPTH_RESET_MIN, localHighContrast * still);
+#else
+        const float depthResetBlend = 1.0;
+#endif
+        blend = mix(blend, depthResetBlend, 1.0 - depthConf);
+    }
 #endif
 #else
     float blend = max(blendBase + velocityPx * TAA_BLEND_MOTION, TAA_BLEND_MIN);
@@ -719,8 +801,19 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
     blend = taaDampFlickerBlend(blend, current.x, history.x, edgeContrast, still, isHand, depthConf);
 #endif
     // 解遮挡作为独立更新下限，完全失配时默认采用当前帧（纯静止高对比细镂空边缘温和重置）。
-    float disocclusion = 1.0 - depthConf;
-    blend = max(blend, mix(TAA_BLEND_DISOCCCLUSION * disocclusion, depthResetBlend, disocclusion * disocclusion));
+    if (depthConf < 1.0) {
+#ifdef TAAU
+        float localHighContrast = smoothstep(TAAU_FLICKER_CONTRAST_LOW, TAAU_FLICKER_CONTRAST_HIGH, localContrast);
+        float depthResetBlend = mix(1.0, TAAU_EDGE_DEPTH_RESET_MIN, localHighContrast * still);
+#else
+        const float depthResetBlend = 1.0;
+#endif
+        float disocclusion = 1.0 - depthConf;
+        blend = max(blend, mix(TAA_BLEND_DISOCCCLUSION * disocclusion, depthResetBlend, disocclusion * disocclusion));
+    }
+#endif
+#ifdef TAA_DH_STABILITY
+    blend = mix(blend, min(blend, 0.045), dhTrust);
 #endif
     if (isHand) blend = max(blend, TAA_BLEND_HAND_MIN);
 #if TAA_DEBUG_VIEW == 1

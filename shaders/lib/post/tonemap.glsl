@@ -140,42 +140,43 @@ vec3 Filmic(vec3 x) {
 }
 
 #if TONEMAP == 4
-// OpenDRT v1.1.0（Jed Smith，GPLv3）64^3 3D LUT 查找，匹配烘焙对数整形与纹素中心。
-vec3 openDrt(vec3 color) {
-    vec3 uvw = min(log2(1.0 + 64.0 * color) / 13.0, vec3(1.0));
-    vec3 encoded = textureLod(colortex4, (63.0 * uvw + 0.5) / 64.0, 0.0).rgb;
-    vec3 display = encoded * encoded;
+// OpenDRT v1.1.0（Jed Smith，GPLv3）64^3 3D LUT 查找：LUT 直接以 gamma 1/2.2 烘焙，非晨昏零 pow 直出 sRGB。
+vec3 openDrtSrgb(vec3 color, float dawnWeight) {
+    vec3 uvw = min(log2(1.0 + 64.0 * color) * (63.0 / (13.0 * 64.0)) + (0.5 / 64.0),
+                   vec3(63.5 / 64.0));
+    vec3 srgb = textureLod(colortex4, uvw, 0.0).rgb;
 #ifndef DIM_NO_ATMOSPHERE
-    // SDR 肩部会抬升亮琥珀光的蓝通道，此处对晴朗晨昏亮暖色轻度恢复纯度；中性高光与浅云顶直通。
-    float phase = 0.25 - abs(fract(sunAngle + 0.25) - 0.5);
-    float dawn = smoothstep(-0.006, 0.001, phase) * (1.0 - smoothstep(0.005, 0.021, phase))
-               * (1.0 - rainStrength);
-    vec2 ratio = color.gb / max(color.r, 1e-5);
-    float amber = (1.0 - smoothstep(0.005, 0.14, ratio.y))
-                * (1.0 - smoothstep(0.15, 0.49, ratio.x)) * smoothstep(0.0, 0.028, ratio.x);
-    float recover = dawn * amber * smoothstep(0.46, 0.87, display.r)
-                  * (1.0 - smoothstep(0.34, 0.66, display.g));
-    display.r += (1.0 - display.r) * 0.85 * recover;
-    display.b *= 1.0 - 0.96 * recover;
+    // 仅晴朗晨昏窗口（uniform 分支，非晨昏零开销）对亮琥珀光轻度恢复纯度；中性高光与浅云顶直通。
+    if (dawnWeight > 0.0) {
+        vec3 display = srgbToLinear(srgb);
+        vec2 ratio = color.gb / max(color.r, 1e-5);
+        float amber = (1.0 - smoothstep(0.005, 0.14, ratio.y))
+                    * (1.0 - smoothstep(0.15, 0.49, ratio.x)) * smoothstep(0.0, 0.028, ratio.x);
+        float recover = dawnWeight * amber * smoothstep(0.46, 0.87, display.r)
+                      * (1.0 - smoothstep(0.34, 0.66, display.g));
+        display.r += (1.0 - display.r) * 0.85 * recover;
+        display.b *= 1.0 - 0.96 * recover;
+        srgb = linearToSrgb(display);
+    }
 #endif
-    return display;
+    return srgb;
 }
 #endif
 
-// 统一色调映射入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable，4 = OpenDRT）。
+// 统一色调映射 + sRGB 输出入口（0 = AgX，1 = Filmic，2 = ACES，3 = Hable，4 = OpenDRT）。
 // 出入口均钳非负，防止前置滤镜负通道或 ACES 暗部微弱负过冲破坏后续 gamma。
-vec3 applyTonemap(vec3 color) {
+vec3 applyTonemapToSrgb(vec3 color, float dawnWeight) {
     color = max(color, 0.0);
-#if TONEMAP == 1
-    return max(Filmic(color), 0.0);
+#if TONEMAP == 4
+    return openDrtSrgb(color, dawnWeight);
+#elif TONEMAP == 1
+    return linearToSrgb(max(Filmic(color), 0.0));
 #elif TONEMAP == 2
-    return max(ACES(color), 0.0);
+    return linearToSrgb(max(ACES(color), 0.0));
 #elif TONEMAP == 3
-    return max(Hable(color), 0.0);
-#elif TONEMAP == 4
-    return openDrt(color);
+    return linearToSrgb(max(Hable(color), 0.0));
 #else
-    return agx(color);
+    return linearToSrgb(agx(color));
 #endif
 }
 

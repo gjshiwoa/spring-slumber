@@ -9,7 +9,7 @@
 #include "/lib/common/utils/space.glsl"
 #include "/lib/post/bloom.glsl"
 #include "/lib/common/utils/noise.glsl"
-#include "/lib/compat/voxy/scene.glsl"
+#include "/lib/compat/lod/scene.glsl"
 #include "/lib/post/exposure.glsl"
 #include "/lib/lighting/ambient.glsl"
 #define FULLSCREEN_TAA_REPROJECT
@@ -22,8 +22,16 @@
 // 通用全屏 vsh 传入的帧数据
 in vec2 vTexCoord;
 flat in vec2 vJitter;
-flat in float vInvExposure;   // 1 / 本帧曝光
-flat in float vExposureRatio; // 本帧曝光 / 上帧生效曝光，用于压缩域历史重映射
+flat in float vInvExposure;      // 1 / 本帧曝光
+flat in float vExposureRatio;    // 本帧曝光 / 上帧生效曝光，用于压缩域历史重映射
+flat in mat3  vCurrToPrevRot;
+flat in vec3  vCurrToPrevTrans;
+flat in vec3  vCurrToPrevHandTrans;
+flat in vec2  vInvViewSize;
+flat in vec2  vProjInvXY;
+#ifdef TAAU
+flat in float vStillScale;
+#endif
 
 // 引擎输出指令须直接检查 SR 注入宏，避免旧版 OptiFine 将失活分支中的派生宏误判为启用
 #if defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
@@ -48,6 +56,10 @@ void main() {
     float debugValue;
     vec3 color = resolveTAA(
         vTexCoord, ivec2(gl_FragCoord.xy), vJitter, vInvExposure, vExposureRatio,
+        vCurrToPrevRot, vCurrToPrevTrans, vCurrToPrevHandTrans, vInvViewSize, vProjInvXY,
+#ifdef TAAU
+        vStillScale,
+#endif
         historyColor, historyDepth, isSky, debugValue
     );
 

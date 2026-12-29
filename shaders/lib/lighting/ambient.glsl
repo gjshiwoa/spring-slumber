@@ -3,6 +3,12 @@
 #ifndef LIB_LIGHTING_AMBIENT_GLSL
 #define LIB_LIGHTING_AMBIENT_GLSL
 
+// 校验 sky-view LUT 或 gutter 预烘焙天光纹素是否携带有效标记且未溢出半精度上限
+bool isSkyLutTexelValid(vec4 texel) {
+    return abs(texel.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
+        && all(lessThan(abs(texel.rgb), vec3(65000.0)));
+}
+
 // 仅基于 sky-view LUT 与夜空气辉的纯大气方向环境光（不含云层，供云层着色及 gutter 尚未就绪时回退）
 void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
 #ifdef END
@@ -23,10 +29,8 @@ void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti
     vec4 skySunProbe  = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, SKYVIEW_LUT_H), 0);
     vec4 skyMoonProbe = texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X, 0), 0);
     bool skyLutValid = frameCounter > 0
-                && abs(skySunProbe.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                && abs(skyMoonProbe.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                && all(lessThan(abs(skySunProbe.rgb), vec3(65000.0)))
-                && all(lessThan(abs(skyMoonProbe.rgb), vec3(65000.0)));
+                    && isSkyLutTexelValid(skySunProbe)
+                    && isSkyLutTexelValid(skyMoonProbe);
     lutValid = skyLutValid ? 1.0 : 0.0;
 
     if (skyLutValid) {
@@ -101,12 +105,9 @@ void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, ou
     vec4 bakedSun  = texelFetch(gaux4, AMBIENT_SUN_TEXEL,  0);
     vec4 bakedAnti = texelFetch(gaux4, AMBIENT_ANTI_TEXEL, 0);
     bool bakedValid = frameCounter > 1
-                   && abs(bakedUp.a   - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                   && abs(bakedSun.a  - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                   && abs(bakedAnti.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                   && all(lessThan(abs(bakedUp.rgb),   vec3(65000.0)))
-                   && all(lessThan(abs(bakedSun.rgb),  vec3(65000.0)))
-                   && all(lessThan(abs(bakedAnti.rgb), vec3(65000.0)));
+                   && isSkyLutTexelValid(bakedUp)
+                   && isSkyLutTexelValid(bakedSun)
+                   && isSkyLutTexelValid(bakedAnti);
     if (bakedValid) {
         lutValid = 1.0;
         skyUp   = max(bakedUp.rgb,   vec3(0.0));
@@ -124,10 +125,7 @@ vec3 skyAmbientColor(out float lutValid) {
     return skyAmbientPureColor(lutValid);
 #else
     vec4 bakedUp = texelFetch(gaux4, AMBIENT_UP_TEXEL, 0);
-    bool bakedValid = frameCounter > 1
-                   && abs(bakedUp.a - SKYVIEW_LUT_VALID_MARKER) < 1e-3
-                   && all(lessThan(abs(bakedUp.rgb), vec3(65000.0)));
-    if (bakedValid) {
+    if (frameCounter > 1 && isSkyLutTexelValid(bakedUp)) {
         lutValid = 1.0;
         return max(bakedUp.rgb, vec3(0.0));
     }
@@ -144,10 +142,10 @@ vec3 frameDirectIrradiance(float sunHeight, float moonHeight) {
 }
 
 // 地表环境光中的阳光间接反弹项（按光源高度平滑缩放，雨天随直射衰减，无直射维度剔除）
-vec3 surfaceSunAmbientBounce(vec3 lightDirWorld, vec3 directIrradiance, vec3 directTransmittance) {
+vec3 surfaceSunAmbientBounce(vec3 lightDirWorld, vec3 directLight) {
 #ifndef DIM_NO_DIRECT_LIGHT
     float elev = 0.15 + 0.85 * clamp(lightDirWorld.y, 0.0, 1.0);
-    return directIrradiance * directTransmittance * (SURFACE_AMBIENT_SUN_BOUNCE * elev);
+    return directLight * (SURFACE_AMBIENT_SUN_BOUNCE * elev);
 #else
     return vec3(0.0);
 #endif
@@ -216,8 +214,7 @@ float shadowTex1HardVisibility(vec3 shadowOrigin) {
 
 // 前向实体光照（直射 + 单 tap 阴影 + 半球天光 + 方块光）；无天光维度直射编译剔除
 vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPos,
-                        vec3 lightDirWorld, vec3 directIrradiance, vec3 directTransmittance,
-                        vec3 skyAmbient) {
+                        vec3 lightDirWorld, vec3 directLight, vec3 skyAmbient) {
     vec3 normalWorld = normalize(viewToWorldDirection(normalView));
     vec2 lmPow4 = lm * lm;
     lmPow4 *= lmPow4;
@@ -238,14 +235,14 @@ vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPo
             sunVis = shadowTex1HardVisibility(shadowOrigin);
         }
 #endif
-        directTerm = directIrradiance * directTransmittance * skyGate * (ndl * sunVis);
+        directTerm = directLight * (skyGate * ndl * sunVis);
     }
 #else
     vec3 directTerm = vec3(0.0);
 #endif
 
     float hemisphere = 0.6 + 0.4 * clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 sunBounce = surfaceSunAmbientBounce(lightDirWorld, directIrradiance, directTransmittance);
+    vec3 sunBounce = surfaceSunAmbientBounce(lightDirWorld, directLight);
     vec3 irradiance = directTerm
                     + (skyAmbient + sunBounce) * (lmPow4.y * hemisphere)
                     + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)

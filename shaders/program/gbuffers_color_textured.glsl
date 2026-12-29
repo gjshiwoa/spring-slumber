@@ -21,13 +21,9 @@ VARYING vec4 vColor;
 layout(location = 0) out vec4 outMaterial; // colortex4
 
 void main() {
-    // 导数须在 discard 前计算
-    vec2 duv1 = dFdx(vTexCoord);
-    vec2 duv2 = dFdy(vTexCoord);
-
     if (outsideRenderRegion()) discard;
 
-    vec4 color = sampleMaterialTexture(tex, vTexCoord, duv1, duv2) * vColor;
+    vec4 color = sampleMaterialTexture(tex, vTexCoord) * vColor;
     if (color.a < CUTOUT_REF) discard;
 
     // 手动与背景打包颜色合成，保留背景高光与兼容标记

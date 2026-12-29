@@ -66,11 +66,9 @@ vec3 hsvToRgb(vec3 hsv) {
 
 // RGB <-> YCoCg 去相关变换，用于时域方差钳制与去噪统计
 vec3 rgbToYCoCg(vec3 color) {
-    return vec3(
-        color.x * 0.25 + color.y * 0.5  + color.z * 0.25,
-        color.x * 0.5  - color.z * 0.5,
-       -color.x * 0.25 + color.y * 0.5  - color.z * 0.25
-    );
+    float rb = (color.x + color.z) * 0.25;
+    float g = color.y * 0.5;
+    return vec3(g + rb, (color.x - color.z) * 0.5, g - rb);
 }
 
 vec3 yCoCgToRgb(vec3 color) {

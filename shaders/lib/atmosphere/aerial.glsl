@@ -77,7 +77,7 @@ vec4 sampleAerialLut(vec3 dirWorld, float tEff, vec3 sunDirWorld, vec3 moonDirWo
     vec3 anchorLight = sunDirWorld.y > SKY_LIGHT_MIN_HEIGHT ? sunDirWorld : moonDirWorld;
     vec2 param = vec2(skyViewLutAzimuthParam(dirWorld, anchorLight),
                       skyViewLutZenithParam(dirWorld, horizon));
-    vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
+    vec2 texel = 1.0 / vec2(viewWidth, viewHeight);
     vec2 localUv = vec2(lutParamToTexelCenter(param.x, float(AERIAL_LUT_W)),
                         lutParamToTexelCenter(param.y, float(AERIAL_LUT_H)));
     vec2 rectSize = vec2(float(AERIAL_LUT_W), float(AERIAL_LUT_H)) * texel;

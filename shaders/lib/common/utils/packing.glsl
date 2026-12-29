@@ -29,44 +29,35 @@ float unpack2x8To16(vec2 data) {
     return float((hi << 8) | lo) / 65535.0;
 }
 
-// 4 个 8bit 值 <-> 2 个 16bit 通道
+// 4 个 8bit 值 <-> 2 个 16bit 通道（16-bit 整数在 FP32 24-bit 尾数内无损精确，纯浮点免 FP/INT 往返转换）
 vec2 pack4x8To2x16(vec4 abcd) {
-    ivec4 quantized = ivec4(clamp(abcd, 0.0, 1.0) * 255.0);
-    int combined1 = (quantized.x << 8) | quantized.y;
-    int combined2 = (quantized.z << 8) | quantized.w;
-    return vec2(float(combined1), float(combined2)) / 65535.0;
+    vec4 quantized = floor(clamp(abcd, 0.0, 1.0) * 255.0);
+    return (quantized.xz * 256.0 + quantized.yw) * (1.0 / 65535.0);
 }
 
 vec4 unpack2x16To4x8(vec2 data) {
-    ivec2 combined = ivec2(data * 65535.0);
-    ivec4 unpacked;
-    unpacked.x = (combined.x >> 8) & 0xFF;
-    unpacked.y = combined.x & 0xFF;
-    unpacked.z = (combined.y >> 8) & 0xFF;
-    unpacked.w = combined.y & 0xFF;
-    return vec4(unpacked) / 255.0;
+    vec2 scaled = floor(clamp(data, 0.0, 1.0) * 65535.0 + 0.5);
+    vec2 hi = floor(scaled * (1.0 / 256.0));
+    vec2 lo = scaled - hi * 256.0;
+    return vec4(hi.x, lo.x, hi.y, lo.y) * (1.0 / 255.0);
 }
 
 // ---- 八面体编码（单位向量 <-> 二维 [0, 1]）----
 
-// 将下半球方向折叠回八面体菱形区域
+// 将下半球方向折叠回八面体菱形区域（无分支版本）
 vec2 octWrap(vec2 v) {
     vec2 w = 1.0 - abs(v.yx);
-    if (v.x < 0.0) w.x = -w.x;
-    if (v.y < 0.0) w.y = -w.y;
-    return w;
+    return mix(-w, w, greaterThanEqual(v, vec2(0.0)));
 }
 
-// 单位向量 -> 二维八面体坐标（零向量退化为 +Z）
+// 非零方向向量 -> 二维八面体坐标（L1 投影天然齐次尺度不变，免多余 length/sqrt；零向量退化为 +Z）
 vec2 encodeOctahedral(vec3 direction) {
-    float length_ = length(direction);
-    if (length_ < 1e-8) {
+    float l1 = abs(direction.x) + abs(direction.y) + abs(direction.z);
+    if (l1 < 1e-8) {
         return vec2(0.5);
     }
 
-    direction /= length_;
-
-    vec2 p = direction.xy / (abs(direction.x) + abs(direction.y) + abs(direction.z));
+    vec2 p = direction.xy / l1;
     if (direction.z < 0.0) {
         p = octWrap(p);
     }
@@ -85,6 +76,27 @@ vec3 decodeOctahedral(vec2 oct) {
     }
 
     return normalize(v);
+}
+
+// ---- 上半球（+Y）八面体编码（单位向量 y >= 0 <-> [0, 1]^2，无分支且 100% 有效纹素）----
+
+// 上半球方向向量 -> 二维 [0, 1]^2（将 L1 菱形旋转 45° 铺满整张正方形，边界严格对应地平线 y = 0）
+vec2 encodeHemiOctahedralY(vec3 direction) {
+    float y = max(direction.y, 0.0);
+    float l1 = abs(direction.x) + y + abs(direction.z);
+    if (l1 < 1e-8) {
+        return vec2(0.5);
+    }
+    vec2 p = direction.xz / l1;
+    return vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+}
+
+// 二维 [0, 1]^2 -> 上半球单位向量（+Y 朝上）
+vec3 decodeHemiOctahedralY(vec2 oct) {
+    vec2 h = clamp(oct, 0.0, 1.0) * 2.0 - 1.0;
+    vec2 p = vec2(h.x + h.y, h.x - h.y) * 0.5;
+    float y = max(1.0 - abs(p.x) - abs(p.y), 0.0);
+    return normalize(vec3(p.x, y, p.y));
 }
 
 #endif

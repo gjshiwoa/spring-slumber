@@ -28,9 +28,14 @@ const int colortex6Format  = RGBA16F;        // 线性 HDR 主颜色
 const int colortex7Format  = RGBA16F;        // 杂项簇（云天空盒 / LUT / 曝光 / 顺序标记）
 const int colortex31Format = RGBA16F;        // SR 运动矢量（仅 SR 启用时引用）
 */
-#ifdef VOXY
+#if defined(VOXY) || defined(DISTANT_HORIZONS)
+#define LOD_ACTIVE
 /*
 const int colortex20Format = R32F; // SR 合并原版与 LOD 深度
+*/
+#endif
+#ifdef VOXY
+/*
 const int colortex16Format = RGBA16F;
 const int colortex17Format = RGBA32F;
 */
@@ -55,19 +60,20 @@ const vec3 DIMENSION_SKY_COLOR = vec3(0.003, 0.002, 0.005);
 #endif
 
 // ---- 天空与大气（colortex7 左下角杂项簇布局 + Chapman 解析散射）----
-const float SKY_TEXTURE_BRIGHTNESS = 4.0;
-
-// colortex7 texel 布局：[0,256)² 云天空盒 | 4px gutter（曝光与顺序标记）| [260,460) 天空 LUT | [460,524) aerial LUT
-const int   SKYBOX_LUT_SIZE        = 256;
+// colortex7 texel 布局：[0,180)² 上半球云天空盒 | 4px gutter（曝光/顺序标记 y=0、帧光 y=1..3、天光烘焙 y=16..18 错开 warp）| [184,384) 天空 LUT | [384,448) aerial LUT
+const int   SKYBOX_LUT_SIZE        = 180;
 const int   SKYVIEW_LUT_W          = 200;
 const int   SKYVIEW_LUT_H          = 100; // 日 / 月上下半区各 200×100
 const int   SKYVIEW_LUT_ORIGIN_X   = SKYBOX_LUT_SIZE + 4;
 const int   AERIAL_LUT_ORIGIN_X    = SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W;
 const ivec2 EXPOSURE_TEXEL          = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 0);
 const ivec2 PASS_ORDER_MARKER_TEXEL = ivec2(SKYVIEW_LUT_ORIGIN_X - 1, 0);
-const ivec2 AMBIENT_UP_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 1);
-const ivec2 AMBIENT_SUN_TEXEL       = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 2);
-const ivec2 AMBIENT_ANTI_TEXEL      = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 3);
+const ivec2 FRAME_DIRECT_LIGHT_TEXEL = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 1);
+const ivec2 FRAME_SUN_DISK_TEXEL     = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 2);
+const ivec2 FRAME_MOON_DISK_TEXEL    = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 3);
+const ivec2 AMBIENT_UP_TEXEL         = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 16);
+const ivec2 AMBIENT_SUN_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 17);
+const ivec2 AMBIENT_ANTI_TEXEL       = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 18);
 
 // Chapman r² 高斯密度散射模型（有效尺度高度 = H² / (2R)）
 const float EARTH_RADIUS                     = 6360e3;
@@ -292,8 +298,8 @@ const float AERIAL_FOG_END        = 0.70;
 const float ALPHA_BEACON_CORE    = 254.1 / 255.0;
 const float BEACON_CORE_EMISSIVE = 240.0 / 255.0;
 
-// colortex4 albedo.a 8-bit 材质槽位（0=无, 251=植被, 252/253=Voxy LOD）
-#ifdef VOXY
+// colortex4 albedo.a 8-bit 材质槽位（0=无, 251=植被, 252/253=远景 LOD）
+#ifdef LOD_ACTIVE
 const float MATERIAL_LOD            = 252.0 / 255.0;
 const float MATERIAL_LOD_VEGETATION = 253.0 / 255.0;
 #endif
@@ -323,13 +329,16 @@ const mat2  WAVING_GUST_ROT    = mat2(0.900447, -0.434966, 0.434966, 0.900447);
 const float WAVING_GUST_SPEED  = 12.0;
 
 // ---- Bloom ----
-// 泛光合成强度（tonemap 前线性加法）
+// 泛光合成强度（tonemap 前能量守恒线性混合）
 #define BLOOM_STRENGTH 0.075 // [0.0 0.04 0.075 0.12 0.18]
-const float BLOOM_UW_STRENGTH_MULT = 1.25; // 水下泛光倍率（柔和晕光而不冲灰背光暗部）
+const float BLOOM_UW_STRENGTH_MULT = 4.5;  // 水下泛光倍率（能量守恒 mix 下强化水体散射柔光）
+const float BLOOM_UW_STRENGTH_MAX  = 0.65; // 水下泛光混合比上限（防高档位过度失焦）
 const float BLOOM_BLUR_STEP        = 1.0;
 const float BLOOM_UPSAMPLE_RADIUS  = 1.0;
-const float BLOOM_WEIGHTS[6]       = float[6](0.70, 0.85, 0.95, 1.05, 1.15, 1.30);
-const float BLOOM_WEIGHT_SUM       = 6.0; // ΣBLOOM_WEIGHTS
+// 逐级上采样 mix 系数（tile0~4 混入更粗级的比例），等效 6 级权重 (0.70, 0.85, 0.95, 1.05, 1.15, 1.30) / 6.0，每级保持能量守恒
+const float BLOOM_UPSAMPLE_MIX[5]  = float[5](
+    5.30 / 6.00, 4.45 / 5.30, 3.50 / 4.45, 2.45 / 3.50, 1.30 / 2.45
+);
 
 // ---- Tonemap 与色彩滤镜 ----
 // 色调映射算子：0=AgX, 1=Filmic, 2=ACES, 3=Hable, 4=OpenDRT
@@ -516,7 +525,10 @@ const float DIRECT_SKYLIGHT_UW_LOW    = 0.0;
 const float DIRECT_SKYLIGHT_UW_HIGH   = 0.65;
 const float DIRECT_SKYLIGHT_GATE_EPS  = 1e-6;
 
-// 直射 GGX 高光（消费 labPBR 高光贴图）
+// 资源包 labPBR 材质贴图（开启后采样 normals/specular 并构造片元 TBN；原版材质关闭可省 2/3 图集带宽与 TBN 开销）
+//#define PBR_MATERIALS
+
+// 直射 GGX 高光（开启 PBR_MATERIALS 时消费 labPBR 高光贴图，关闭时按默认漫粗糙度解析求值）
 #define DIRECT_SPECULAR
 #define DIRECT_SPECULAR_STRENGTH 1.0 // [0.5 1.0 1.5]
 const float SPECULAR_ALPHA_MIN = 0.002;
@@ -538,6 +550,7 @@ const float shadowDistanceRenderMul  = 1.0;
 const float sunPathRotation          = -30.0; // [-40.0 -30.0 -20.0 -10.0 0.0 10.0 20.0 30.0 40.0]
 const bool  shadowHardwareFiltering0 = true;  // shadowtex0 硬件 PCF
 const bool  shadowHardwareFiltering1 = true;  // shadowtex1 硬件 PCF（仅不透明深度比较）
+const bool  shadowcolor0Clear        = false; // 仅半透明覆写且消费端以 shadowtex1>shadowtex0 门控，免每帧清屏写带宽
 const float SHADOW_DISTORT_FACTOR    = 0.85;
 const float SHADOW_DEPTH_SCALE       = 0.2;
 const int   SHADOW_PCF_SAMPLES       = 12;
@@ -580,7 +593,6 @@ const float CAUSTICS_DRIFT_SPEED      = 0.155;  // 宏观层顺风平移速率�
 const float CAUSTICS_FINE_DRIFT_SPEED = 0.250;  // 微观层顺风平移速率（平铺/秒，约 0.88 格/秒，与大涌自然错速）
 const float CAUSTICS_ANIM_SPEED       = 0.16;   // 32 帧共动色散形变速率（周/秒，零跳帧重影）
 const float CAUSTICS_TEX_MAX          = 7.0;    // R8 sqrt 编码解码峰值（与离线烘焙一致）
-const float CAUSTICS_PROJ_MIN_Y       = 0.20;   // 焦散与水下体积光柱共用的主光源投影最小垂向分量（防低日角拉伸奇异）
 const float CAUSTICS_DISPERSION       = 0.0024; // 真纹理 RGB 微色散 UV 偏移（浅滩显现、深水淡出）
 const float CAUSTICS_FOCUS_DEPTH      = 0.85;  // 浅水焦散由零渐聚至满强的水深（格）
 const float CAUSTICS_DEPTH_FADE       = 13.0;  // 深水焦散衰减特征水深（格）
@@ -634,6 +646,7 @@ const float WATER_CREST_SKY_MIN         = 0.80; // 波谷天光轻度自遮蔽�
 const float WATER_CREST_SKY_MAX         = 1.25; // 波脊天光抬亮上限
 // 水体前向次表面散射（Water SSS，柔和前向散射并在高空俯视与低日角掠射时衰减，避免青绿亮条）
 #define WATER_SSS_STRENGTH 1.0 // [0.0 0.25 0.5 0.75 1.0 1.25 1.5 2.0]
+const float WATER_SSS_BASE_SCALE        = 0.014;
 const float WATER_SSS_DISTORT           = 0.45;
 const float WATER_SSS_PHASE_G           = 0.42;
 const float WATER_SSS_SUN_Y_SCALE       = 0.25;
@@ -653,7 +666,6 @@ const float WATER_UW_ENV_LIGHT_SCALE    = 1.0 / 240.0;
 const float WATER_UW_ENV_POWER          = 2.2;
 const float WATER_UW_ENV_FLOOR          = 0.001;
 const float WATER_DIFFUSE_STRENGTH      = 1.0;
-const float WATER_DIFFUSE_POWER         = 3.0;
 
 // 水下焦散对齐体积光柱（20 步指数重要性分层采样 + 双层 Mie 相函数，仅水下启用、陆地零开销）
 #define WATER_UW_GODRAYS
@@ -709,7 +721,7 @@ const float WAVE_PARALLAX_SHORE_DEPTH = 0.80; // 浅岸视差平滑收束水深�
 const float WAVE_PARALLAX_ANGLE_LOW   = 0.06; // 极小掠角平滑收束视差位移（不影响波面法线）
 const float WAVE_PARALLAX_ANGLE_HIGH  = 0.28;
 const float WAVE_PARALLAX_FP_LOW      = 0.20; // 远距足迹平滑收束视差位移（米）
-const float WAVE_PARALLAX_FP_HIGH     = 0.70;
+const float WAVE_PARALLAX_FP_HIGH     = 0.50;
 #endif
 
 // 水面折射位移强度
@@ -732,8 +744,8 @@ const float WATER_REFL_SKY_GATE_GAMMA   = 2.2;
 // 2D 屏幕空间反射（SSR）
 const float WATER_SSR_SHORT_EDGE_STEPS       = 28.0;
 const float WATER_SSR_INITIAL_STEP_SCALE     = 0.85;  // 渐进步进首步倍率（近距精细、远距快速跨屏）
-const float WATER_SSR_STEP_GROWTH            = 1.18;  // 渐进步进每步步长增长倍率（16 步覆盖 2.21x 短边 > 16:9 对角线）
-const int   WATER_SSR_MAX_STEPS              = 16;    // 渐进步进最大步数上限（4 批 4-way 预取）
+const float WATER_SSR_STEP_GROWTH            = 1.30;  // 渐进步进每步步长增长倍率（12 步覆盖 2.26x 短边 > 16:9 对角线）
+const int   WATER_SSR_MAX_STEPS              = 12;    // 渐进步进最大步数上限（3 批 4-way 预取）
 const float WATER_SSR_MIN_FRESNEL            = 0.032; // 低于此 Fresnel 直接跳过 SSR 走天空回退
 const float WATER_SSR_FRESNEL_FADE           = 0.055; // SSR 置信度平滑淡入上限 Fresnel
 #define WATER_SSR_ADAPTIVE_STRIDE
@@ -743,6 +755,11 @@ const float WATER_SSR_STRIDE_MAX_EXTRA       = 0.25;
 const float WATER_SSR_DIST_STRIDE_START      = 18.0;  // 中远距海面 SSR 步距放宽起点（米，近岸保持 1.0x）
 const float WATER_SSR_DIST_STRIDE_END        = 72.0;  // 中远距海面 SSR 步距放宽终点（米）
 const float WATER_SSR_DIST_STRIDE_EXTRA      = 0.65;  // 远景最大额外步距倍率
+const float WATER_SSR_ELEV_STRIDE_LOW        = 0.25;  // 朝天高仰角反射射线步距放宽起点（reflDirW.y）
+const float WATER_SSR_ELEV_STRIDE_HIGH       = 0.65;  // 朝天高仰角反射射线步距放宽终点
+const float WATER_SSR_ELEV_STRIDE_EXTRA      = 0.70;  // 朝天射线最大额外步距倍率（近岸保守收敛）
+const float WATER_SSR_FAR_FADE_START         = 0.72;  // 远水边界雾区 SSR 平滑淡出起点（×boundaryFogDistance）
+const float WATER_SSR_FAR_FADE_END           = 0.88;  // 远水边界雾区 SSR 跳过终点（×boundaryFogDistance）
 #define WATER_SSR_SHORT_SEGMENT_SAMPLES
 const float WATER_SSR_SHORT_SEGMENT_MIN_STEPS = 3.0;
 const float WATER_SSR_HIT_TOLERANCE          = 0.1;

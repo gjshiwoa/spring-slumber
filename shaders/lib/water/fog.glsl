@@ -1,7 +1,57 @@
-// 水雾光照、水下方向散射雾与焦散对齐水下体积光柱（仅片段阶段，WATER_FOG 门控）。
-// 依赖：constants.glsl、uniforms.glsl（光柱另需 CAUSTICS_3D_SAMPLER）、utils/color.glsl、utils/space.glsl、utils/noise.glsl。
+// 水雾光照、水下方向散射雾与焦散对齐水下体积光柱（WATER_FOG 门控；顶点阶段估算水下真实水面高度，片段阶段渲染水雾与光柱）。
+// 依赖：constants.glsl、uniforms.glsl（光柱另需 CAUSTICS_3D_SAMPLER、utils/packing.glsl）、utils/color.glsl、utils/space.glsl、utils/noise.glsl。
 #ifndef LIB_WATER_FOG_GLSL
 #define LIB_WATER_FOG_GLSL
+
+#if defined(STAGE_VERTEX) && defined(WATER_FOG) && defined(WATER_UW_GODRAYS) && defined(CAUSTICS_3D_SAMPLER) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
+// 顶点阶段估算水下相机所在水体的真实水面高度（仅 isEyeInWater == 1 时执行，4 顶点零片元开销）：
+// 以世界空间水平探针采样 shadowtex1/shadowtex0/shadowcolor0，过滤实心遮挡与未清屏旧残留，
+// 优先采用相机正上方水面，被桥/崖遮挡时平滑回退至 3m/10m 邻域水面，保证与海底焦散同源零漂移对齐。
+float waterEstimateSurfaceY(vec3 lightDirWorld) {
+    vec3 eyeRelWorld = gbufferModelViewInverse[3].xyz;
+    float eyeWorldY = eyeRelWorld.y + cameraPosition.y;
+    if (isEyeInWater != 1 || lightDirWorld.y <= 1e-4) return eyeWorldY;
+
+    float metersPerShadowZ = 2.0 / max(abs(shadowProjection[2][2]) * SHADOW_DEPTH_SCALE, 1e-6);
+    float shadowResF = float(shadowMapResolution);
+    ivec2 maxShadowTexel = ivec2(shadowMapResolution - 1);
+
+    const vec2 probes[9] = vec2[9](
+        vec2(  0.0,   0.0),
+        vec2(  3.0,   0.0), vec2( -3.0,   0.0), vec2(  0.0,   3.0), vec2(  0.0,  -3.0),
+        vec2( 10.0,   0.0), vec2(-10.0,   0.0), vec2(  0.0,  10.0), vec2(  0.0, -10.0)
+    );
+
+    float ySum = 0.0;
+    float count = 0.0;
+    for (int i = 0; i < 9; i++) {
+        // 中心命中即代表相机正上方开阔水面；近环命中则不再扩大到远环，避免误采远处不同海拔水池
+        if ((i == 1 || i == 5) && count > 0.0) break;
+
+        float dummyDistort;
+        vec3 sp = relativeWorldToShadowScreen(eyeRelWorld + vec3(probes[i].x, 0.0, probes[i].y), dummyDistort);
+        if (any(notEqual(clamp(sp.xy, 0.0, 1.0), sp.xy))) continue;
+
+        float spZ = sp.z - SHADOW_BIAS_DEPTH;
+        // 严格以 shadowtex1 > 0.5 && shadowtex0 < 0.5 门控：排除实心遮挡及 shadowcolor0 未清屏旧残留
+        float o = textureLod(shadowtex1, vec3(sp.xy, spZ), 0.0);
+        float v = textureLod(shadowtex0, vec3(sp.xy, spZ), 0.0);
+        if (o > 0.5 && v < 0.5) {
+            ivec2 texel = clamp(ivec2(sp.xy * shadowResF), ivec2(0), maxShadowTexel);
+            vec4 sc = texelFetch(shadowcolor0, texel, 0);
+            if (sc.a < SHADOW_COLOR_WATER_TEST) {
+                float waterShadowZ = unpack2x8To16(sc.rg);
+                if (sp.z >= waterShadowZ - 1e-4) {
+                    float sunWaterDist = max(sp.z - waterShadowZ, 0.0) * metersPerShadowZ;
+                    ySum += eyeWorldY + sunWaterDist * lightDirWorld.y;
+                    count += 1.0;
+                }
+            }
+        }
+    }
+    return count > 0.0 ? (ySum / count) : eyeWorldY;
+}
+#endif
 
 #ifdef STAGE_FRAGMENT
 
@@ -76,7 +126,8 @@ vec3 waterUnderwaterFogColor(vec3 dirWorld, vec3 lightDirWorld,
 #if defined(WATER_UW_GODRAYS) && defined(CAUSTICS_3D_SAMPLER) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
 // 焦散对齐水下体积光柱：20 步等权指数重要性分层采样（反演 exp(-sigma*t) CDF，全路径 [0, tLimit] 完整覆盖）
 // + 黄金比例 R1 时域 IGN 抖动 + 双层 Mie(HG) 相函数，采样 CAUSTICS_3D_SAMPLER 3D 光学焦散使光柱与海底焦散同源对齐。
-vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradiance, float maxDist) {
+vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradiance,
+                            float maxDist, float waterSurfaceY) {
     float envLight = waterUwEnvLight();
     float rainFade = 1.0 - 0.85 * rainStrength;
     if (maxDist <= 0.05 || rainFade <= 0.01 || envLight <= 0.02
@@ -84,8 +135,14 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
         return vec3(0.0);
     }
 
-    vec2 lightSlope = lightDirWorld.xz / max(lightDirWorld.y, CAUSTICS_PROJ_MIN_Y);
-    float cosTheta = clamp(dot(viewDirW, lightDirWorld), -1.0, 1.0);
+    // 按斯涅尔定律沿水下折射光线反投至真实水面交点（与 caustics.glsl 完全同源对齐）：
+    // 水面枢轴 waterSurfaceY 消除 y=0 海拔伪漂移，折射方向 refrLightDir 同步驱动 Mie 前向高峰与 Snell 窗口太阳汇聚
+    const float invWaterIor = 1.0 / WATER_REFRAT_IOR;
+    float refrY = sqrt(max(1.0 - dot(lightDirWorld.xz, lightDirWorld.xz) * (invWaterIor * invWaterIor), 1e-4));
+    vec3 refrLightDir = vec3(lightDirWorld.x * invWaterIor, refrY, lightDirWorld.z * invWaterIor);
+    vec2 refrSlope = refrLightDir.xz / refrLightDir.y;
+
+    float cosTheta = clamp(dot(viewDirW, refrLightDir), -1.0, 1.0);
     // 双层 Mie(HG) 相函数：宽瓣保侧视光柱层次，窄前向瓣经 C^∞ 软限幅拉出太阳方向高峰
     float phaseWide = waterUwPhaseHG(cosTheta, WATER_UW_GODRAYS_PHASE_G1);
     float phasePeakRaw = waterUwPhaseHG(cosTheta, WATER_UW_GODRAYS_PHASE_G2);
@@ -93,16 +150,16 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
     float phase = WATER_UW_GODRAYS_PHASE_W1 * phaseWide
                 + WATER_UW_GODRAYS_PHASE_W2 * phasePeak;
 
-    // 预计算阴影与 3D 焦散投影射线（关于步距 t 线性，循环内免 mat4 乘法）
+    // 预计算阴影与 3D 焦散投影射线（关于步距 t 线性，按向量顺序变换免逐像素 mat4*mat4）
     vec3 eyeRelWorld = gbufferModelViewInverse[3].xyz;
-    mat4 shadowVP = shadowProjection * shadowModelView;
-    vec3 shadowOrigin = (shadowVP * vec4(eyeRelWorld, 1.0)).xyz;
-    vec3 shadowDir = (shadowVP * vec4(viewDirW, 0.0)).xyz;
+    vec3 shadowOrigin = (shadowProjection * (shadowModelView * vec4(eyeRelWorld, 1.0))).xyz;
+    vec3 shadowDir = (shadowProjection * vec4(mat3(shadowModelView) * viewDirW, 0.0)).xyz;
 
-    // 与阴影射线和 caustics.glsl 严格同轴的主光源投影 + 90° 正交交叉层（消除单向波纹在侧视方向的各向异性盲区）
+    // 与 caustics.glsl 严格同源的水面斯涅尔折射投影 + 90° 正交交叉层（消除单向波纹在侧视方向的各向异性盲区）
     vec2 driftMacro = CAUSTICS_WIND_DIR * (frameTimeCounter * CAUSTICS_DRIFT_SPEED);
-    vec2 eyeProj = eyeRelWorld.xz - (eyeRelWorld.y + cameraPosition.y) * lightSlope;
-    vec2 stepProj = viewDirW.xz - viewDirW.y * lightSlope;
+    float eyeWaterDepth = waterSurfaceY - (eyeRelWorld.y + cameraPosition.y);
+    vec2 eyeProj = eyeRelWorld.xz + eyeWaterDepth * refrSlope;
+    vec2 stepProj = viewDirW.xz - viewDirW.y * refrSlope;
     vec2 causticUvOrigin = fract(cameraPosition.xz / CAUSTICS_TILE_SIZE - driftMacro)
                          + eyeProj / CAUSTICS_TILE_SIZE;
     vec2 causticUvStep = stepProj / CAUSTICS_TILE_SIZE;
@@ -172,14 +229,15 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
 
 // 相机在水中的整屏比尔-朗伯吸收、方向性水雾与焦散对齐阳光光柱（composite_fog 消费）。
 void applyUnderwaterFog(inout vec3 color, vec3 viewPos, bool skyPixel,
-                        vec3 lightDirWorld, vec3 directIrradiance, vec3 skyAmbient) {
+                        vec3 lightDirWorld, vec3 directIrradiance, vec3 skyAmbient,
+                        float waterSurfaceY) {
     float dist = skyPixel ? 1e6 : length(viewPos); // 天空像素按满雾处理
     vec3 viewDirW = normalize(viewToWorldDirection(viewPos));
     vec3 fogLit = waterUnderwaterFogColor(viewDirW, lightDirWorld, directIrradiance, skyAmbient);
     color *= exp(-waterUwAbsorption() * dist);
     color = mix(color, fogLit, 1.0 - exp(-dist / WATER_UW_VISIBILITY));
 #if defined(WATER_UW_GODRAYS) && defined(CAUSTICS_3D_SAMPLER) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
-    color += waterUnderwaterGodrays(viewDirW, lightDirWorld, directIrradiance, dist);
+    color += waterUnderwaterGodrays(viewDirW, lightDirWorld, directIrradiance, dist, waterSurfaceY);
 #endif
 }
 #endif

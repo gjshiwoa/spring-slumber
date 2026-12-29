@@ -10,9 +10,8 @@
 #include "/lib/common/utils/noise.glsl"
 #include "/lib/common/utils/packing.glsl"
 #include "/lib/common/pipeline/gbuffer_data.glsl"
-#include "/lib/common/pipeline/pass_order_marker.glsl"
 #include "/lib/common/utils/space.glsl"
-#include "/lib/compat/voxy/scene.glsl"
+#include "/lib/compat/lod/scene.glsl"
 #include "/lib/atmosphere/atmosphere.glsl"
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
@@ -28,6 +27,7 @@ VARYING vec2 vTexCoord;
 VARYING vec4 vColor;
 VARYING vec2 vLmcoord;
 VARYING vec3 vViewPos;
+flat VARYING vec3 vFaceNormalW;  // 顶点世界几何法线（flat 免插值与片元 dFdx/dFdy）
 flat VARYING vec2 vJitter;       // TAA 抖动（UV 域，帧级常量免插值）
 flat VARYING vec3 vSunDirection; // 帧级光照与大气数据（均免透视插值）
 flat VARYING vec3 vMoonDirection;
@@ -39,9 +39,8 @@ flat VARYING vec3 vMoonDiskTrans;
 #endif
 flat VARYING vec3 vSkyAmbient;
 flat VARYING vec3 vHorizon;
-// 打包标量标记降低插值属性加载：x=skyLutValid, y=bgDecodeScale, z=afterDeferred, w=isWater
-flat VARYING vec4 vWaterFlags;
-flat VARYING vec4 vWaveCapCS;    // 顶点预计算 2 级毛细风纹演化相位 (cos0, sin0, cos1, sin1)
+// 打包标量标记降低插值属性加载：x=skyLutValid, y=bgDecodeScale, z=isWater
+flat VARYING vec3 vWaterFlags;
 
 // ================================ FRAGMENT ================================
 #ifdef STAGE_FRAGMENT
@@ -50,42 +49,30 @@ flat VARYING vec4 vWaveCapCS;    // 顶点预计算 2 级毛细风纹演化相�
 layout(location = 0) out vec4 outColor; // colortex6
 
 void main() {
-    // 导数须在 discard 和分支前计算；法线叉乘与旋转下沉至水面分支免玻璃白算
-    vec2 duv1 = dFdx(vTexCoord);
-    vec2 duv2 = dFdy(vTexCoord);
-    vec3 waterDpdx = dFdx(vViewPos);
-    vec3 waterDpdy = dFdy(vViewPos);
-
     if (outsideRenderRegion()) discard;
 
+    // water 族恒在 deferred 之后执行；vWaterFlags.z 为 flat varying，2x2 quad 内严格一致，免导数与隐式 mip 互扰
+    vec2 lm = remapLightmap(vLmcoord);
     if (vWaterFlags.z > 0.5) {
-        vec2 lm = remapLightmap(vLmcoord);
-        if (vWaterFlags.w > 0.5) {
-            // 水面：免采图集（雾基色取顶点水色），着色器内完成合成并以 alpha=1 覆写
-            vec3 waterFaceNormalW = viewToWorldDirection(normalize(cross(waterDpdx, waterDpdy)));
+        // 水面：免采图集（雾基色取顶点水色），着色器内完成合成并以 alpha=1 覆写
 #ifdef DIM_NO_ATMOSPHERE
-            vec4 sunDiskTrans = vec4(0.0);
-            vec3 moonDiskTrans = vec3(0.0);
+        vec4 sunDiskTrans = vec4(0.0);
+        vec3 moonDiskTrans = vec3(0.0);
 #else
-            vec4 sunDiskTrans = vSunDiskTrans;
-            vec3 moonDiskTrans = vMoonDiskTrans;
+        vec4 sunDiskTrans = vSunDiskTrans;
+        vec3 moonDiskTrans = vMoonDiskTrans;
 #endif
-            vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
-                                                vSunDirection, vMoonDirection, vLightDirection, vHorizon,
-                                                vWaterFlags.x, vDirectLight, sunDiskTrans, moonDiskTrans,
-                                                vSkyAmbient, vWaterFlags.y, vJitter, waterFaceNormalW,
-                                                vWaveCapCS);
-            outColor = vec4(composited, 1.0);
-        } else {
-            // 玻璃等其余半透明：轻量前向光照，直通 alpha 交硬件混合
-            vec4 color = sampleMaterialTexture(tex, vTexCoord, duv1, duv2) * vColor;
-            if (color.a < CUTOUT_REF) discard;
-            vec3 lit = forwardLightmapShade(srgbToLinear(color.rgb), lm, vSkyAmbient);
-            outColor = vec4(lit, color.a);
-        }
+        vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
+                                            vSunDirection, vMoonDirection, vLightDirection, vHorizon,
+                                            vWaterFlags.x, vDirectLight, sunDiskTrans, moonDiskTrans,
+                                            vSkyAmbient, vWaterFlags.y, vJitter, vFaceNormalW);
+        outColor = vec4(composited, 1.0);
     } else {
-        // deferred 之前防御分支：输出 alpha=0（no-op）
-        outColor = vec4(0.0);
+        // 玻璃等其余半透明：轻量前向光照，直通 alpha 交硬件混合（一致控制流直接走 TXB）
+        vec4 color = sampleMaterialTexture(tex, vTexCoord) * vColor;
+        if (color.a < CUTOUT_REF) discard;
+        vec3 lit = forwardLightmapShade(srgbToLinear(color.rgb), lm, vSkyAmbient);
+        outColor = vec4(lit, color.a);
     }
 }
 
@@ -103,37 +90,69 @@ void main() {
     vColor = gl_Color;
     vLmcoord = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;
     vViewPos = (gl_ModelViewMatrix * gl_Vertex).xyz;
-    vJitter = taaJitterUV();
 
-    // 帧级光照、大气与地平线数据（与 fullscreen_vsh 严格同源）
-    vSunDirection = normalize(viewToWorldDirection(sunPosition));
-    vMoonDirection = normalize(viewToWorldDirection(moonPosition));
-    vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
-#ifdef DIM_NO_DIRECT_LIGHT
-    vDirectLight = vec3(0.0);
-#else
-    vDirectLight = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y)
-                 * surfaceDirectTransmittance(r, vLightDirection, vSunDirection);
-#endif
-#ifndef DIM_NO_ATMOSPHERE
-    vSunDiskTrans = celestialSunTransmittance(r, vSunDirection);
-    vMoonDiskTrans = celestialMoonTransmittance(r, vMoonDirection);
-#endif
-    vHorizon = observerHorizonGeometry();
-
-    float lutValid;
+    bool isWater = mc_Entity.x == BLOCK_WATER;
+    float lutValid = 0.0;
     vSkyAmbient = skyAmbientColor(lutValid);
 
-    // 背景快照解码系数：与 deferred_init 编码端读取同一曝光槽位
-    float bgExposure = texelFetch(gaux4, EXPOSURE_TEXEL, 0).r;
-    bgExposure = (bgExposure > 1e-4 && bgExposure < 1e4) ? bgExposure : 1.0;
-    float bgDecodeScale = WATER_BG_SNAPSHOT_HEADROOM / bgExposure;
+    float bgDecodeScale = 1.0;
+    if (isWater) {
+        // 顶点世界几何法线（含零长度保护），免除片元 dFdx/dFdy 导数叉积与 2x2 边界跳变
+        vec3 nView = gl_NormalMatrix * gl_Normal;
+        float nLenSq = dot(nView, nView);
+        vFaceNormalW = nLenSq > 1e-8 ? viewToWorldDirection(nView * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
 
-    vWaterFlags = vec4(lutValid, bgDecodeScale,
-                       isAfterDeferred() ? 1.0 : 0.0,
-                       mc_Entity.x == BLOCK_WATER ? 1.0 : 0.0);
-    vWaveCapCS = waterWaveCapMorphCS();
+        vJitter = taaJitterUV();
+        vSunDirection = normalize(viewToWorldDirection(sunPosition));
+        vMoonDirection = normalize(viewToWorldDirection(moonPosition));
+        vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
+        float r = EARTH_RADIUS + max(cameraPosition.y, 1.0);
+#ifdef DIM_NO_DIRECT_LIGHT
+        vDirectLight = vec3(0.0);
+#elif defined(DIM_NO_ATMOSPHERE)
+        vDirectLight = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y)
+                     * surfaceDirectTransmittance(r, vLightDirection, vSunDirection);
+#else
+        // 优先读取 composite14 预烘焙的 colortex7 gutter 帧级大气透射，避免海面数万顶点重复算 Chapman erfcx
+        vec4 bakedDirect = texelFetch(gaux4, FRAME_DIRECT_LIGHT_TEXEL, 0);
+        if (frameCounter > 1 && isSkyLutTexelValid(bakedDirect)) {
+            vDirectLight = max(bakedDirect.rgb, vec3(0.0));
+        } else {
+            vDirectLight = frameDirectIrradiance(vSunDirection.y, vMoonDirection.y)
+                         * surfaceDirectTransmittance(r, vLightDirection, vSunDirection);
+        }
+#endif
+#ifndef DIM_NO_ATMOSPHERE
+        vec4 bakedMoon = texelFetch(gaux4, FRAME_MOON_DISK_TEXEL, 0);
+        if (frameCounter > 1 && isSkyLutTexelValid(bakedMoon)) {
+            vSunDiskTrans = max(texelFetch(gaux4, FRAME_SUN_DISK_TEXEL, 0), vec4(0.0));
+            vMoonDiskTrans = max(bakedMoon.rgb, vec3(0.0));
+        } else {
+            vSunDiskTrans = celestialSunTransmittance(r, vSunDirection);
+            vMoonDiskTrans = celestialMoonTransmittance(r, vMoonDirection);
+        }
+#endif
+        vHorizon = observerHorizonGeometry();
+
+        // 背景快照解码系数：与 deferred_init 编码端读取同一曝光槽位
+        float bgExposure = texelFetch(gaux4, EXPOSURE_TEXEL, 0).r;
+        bgExposure = (bgExposure > 1e-4 && bgExposure < 1e4) ? bgExposure : 1.0;
+        bgDecodeScale = WATER_BG_SNAPSHOT_HEADROOM / bgExposure;
+    } else {
+        vFaceNormalW = vec3(0.0, 1.0, 0.0);
+        vJitter = vec2(0.0);
+        vSunDirection = vec3(0.0, 1.0, 0.0);
+        vMoonDirection = vec3(0.0, -1.0, 0.0);
+        vLightDirection = vec3(0.0, 1.0, 0.0);
+        vDirectLight = vec3(0.0);
+#ifndef DIM_NO_ATMOSPHERE
+        vSunDiskTrans = vec4(0.0);
+        vMoonDiskTrans = vec3(0.0);
+#endif
+        vHorizon = vec3(0.0);
+    }
+
+    vWaterFlags = vec3(lutValid, bgDecodeScale, isWater ? 1.0 : 0.0);
 }
 
 #endif

@@ -24,21 +24,25 @@ flat VARYING vec4 vTargetRectPx;
 flat VARYING vec2 vMiscBboxMax;
 #endif
 #if BLOOM_LEVEL == 0 && !defined(DIM_NO_ATMOSPHERE)
-VARYING float vSkyObserverRadius;
-VARYING vec3 vSkyHorizon;
-VARYING vec3 vSkySunDirection;
-VARYING vec3 vSkyMoonDirection;
-VARYING vec3 vSkySunOpticalDepth;
-VARYING vec3 vSkyMoonOpticalDepth;
-VARYING vec3 vSkySunAmbientField;
-VARYING vec3 vSkyMoonAmbientField;
+flat VARYING float vSkyObserverRadius;
+flat VARYING vec3 vSkyHorizon;
+flat VARYING vec3 vSkySunDirection;
+flat VARYING vec3 vSkyMoonDirection;
+flat VARYING vec3 vSkySunOpticalDepth;
+flat VARYING vec3 vSkyMoonOpticalDepth;
+flat VARYING vec3 vSkySunAmbientField;
+flat VARYING vec3 vSkyMoonAmbientField;
 flat VARYING float vSkyLutValid;
+// 预烘焙供 gbuffers_water / gbuffers_entities 顶点直接读取的帧级直射与天体透射
+flat VARYING vec3 vFrameDirectLight;
+flat VARYING vec4 vFrameSunDiskTrans;
+flat VARYING vec3 vFrameMoonDiskTrans;
 #ifdef CLOUDS_2D
 // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式）
-VARYING vec3 vLightDirection;
-VARYING vec3 vDirectIrradiance;
-VARYING vec3 vCloudTransmittance;
-VARYING vec3 vSkyAmbient;
+flat VARYING vec3 vLightDirection;
+flat VARYING vec3 vDirectIrradiance;
+flat VARYING vec3 vCloudTransmittance;
+flat VARYING vec3 vSkyAmbient;
 #endif
 #endif
 
@@ -81,13 +85,20 @@ void main() {
         outMisc = vec4(0.0);
     }
 #ifndef DIM_NO_ATMOSPHERE
-    else if (pixel == AMBIENT_UP_TEXEL) {
-        // 天空盒半球环境光预烘焙（含大气 LUT + 夜空气辉 + 云层天空盒）
-        outMisc = skyboxAmbientBakeTexel(0, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
-    } else if (pixel == AMBIENT_SUN_TEXEL) {
-        outMisc = skyboxAmbientBakeTexel(1, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
-    } else if (pixel == AMBIENT_ANTI_TEXEL) {
-        outMisc = skyboxAmbientBakeTexel(2, vSkySunDirection, vSkyMoonDirection, vSkyHorizon, vSkyLutValid > 0.5);
+    else if (pixel.x == AMBIENT_UP_TEXEL.x
+          && pixel.y >= AMBIENT_UP_TEXEL.y
+          && pixel.y <= AMBIENT_ANTI_TEXEL.y) {
+        // 天空盒半球环境光预烘焙（3 槽合并单分支，让同 warp 3 线程锁步并行执行 25 方向积分）
+        outMisc = skyboxAmbientBakeTexel(pixel.y - AMBIENT_UP_TEXEL.y,
+                                         vSkySunDirection, vSkyMoonDirection,
+                                         vSkyHorizon, vSkyLutValid > 0.5);
+    } else if (pixel == FRAME_DIRECT_LIGHT_TEXEL) {
+        // 预烘焙帧级直射光（供 gbuffers_water / gbuffers_entities 顶点免 Chapman erfcx 读取）
+        outMisc = vec4(vFrameDirectLight, SKYVIEW_LUT_VALID_MARKER);
+    } else if (pixel == FRAME_SUN_DISK_TEXEL) {
+        outMisc = vFrameSunDiskTrans;
+    } else if (pixel == FRAME_MOON_DISK_TEXEL) {
+        outMisc = vec4(vFrameMoonDiskTrans, SKYVIEW_LUT_VALID_MARKER);
     }
     else if (pixel.y < 2 * SKYVIEW_LUT_H
           && pixel.x >= SKYVIEW_LUT_ORIGIN_X
@@ -110,18 +121,13 @@ void main() {
     }
 #ifdef CLOUDS_2D
     else if (pixel.x < SKYBOX_LUT_SIZE && pixel.y < SKYBOX_LUT_SIZE) {
-        // 云层天空盒（[0,256)^2 八面体，快路径无抖动），供水面反射未命中 SSR 时单次采样
+        // 上半球云层天空盒（[0,180)^2 八面体，快路径无抖动），100% 有效上半球纹素供水面反射与天光积分
         vec3 skyboxDir = cloudSkyboxDir(pixel);
-        // 云层下方仰视时下半球必然被行星遮挡，直接早退跳过球壳求交与卷云判定
-        if (skyboxDir.y < -0.05 && cameraPosition.y < CLOUDS_2D_HEIGHT) {
-            outMisc = vec4(0.0);
-        } else {
-            vec3 skyboxBase = getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection,
-                                               vSkyHorizon, vSkyLutValid > 0.5);
-            outMisc = getPlanarCloudsWorld(skyboxDir, vSkySunDirection, vLightDirection,
-                                           vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
-                                           skyboxBase, vec4(0.0), false);
-        }
+        vec3 skyboxBase = getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection,
+                                           vSkyHorizon, vSkyLutValid > 0.5);
+        outMisc = getPlanarCloudsWorld(skyboxDir, vSkySunDirection, vLightDirection,
+                                       vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
+                                       skyboxBase, vec4(0.0), false);
     }
 #endif
 #if defined(AERIAL_PERSPECTIVE) && !defined(FOG_UNIFIED_COLOR)
@@ -152,12 +158,13 @@ void main() {
 void main() {
     vec4 pos = ftransform();
     vec2 quadUv = pos.xy / pos.w * 0.5 + 0.5;
-    // 压缩 quad 到图集（与 BLOOM_LEVEL 0 时的 colortex7 槽位）包围盒，并预传目标矩形给片元阶段
-    vec2 rectMax = bloomTileRectMax();
+    // 压缩 quad 到所需包围盒，并预传目标矩形给片元阶段
     vTargetRectPx = bloomTilePixelRect(BLOOM_LEVEL);
 #if BLOOM_LEVEL == 0
+    // final 仅消费 tile0，无需保活 tile1~5，收缩至 tile0 与 colortex7 杂项簇的联合包围盒
+    vec4 tile0Rect = bloomTileRect(0);
     vec2 miscMax = bloomMiscRectMax();
-    rectMax = max(rectMax, miscMax);
+    vec2 rectMax = max(tile0Rect.xy + tile0Rect.zw, miscMax);
     vMiscBboxMax = miscMax;
 
 #ifndef DIM_NO_ATMOSPHERE
@@ -180,14 +187,25 @@ void main() {
     vec3 cloudSkyAmbient = skyAmbientPureColor(cloudSkyLutValid);
     vSkyLutValid = cloudSkyLutValid;
 
+    // 复用已求出的日/月大气光学深度预烘焙帧级透射槽，免几何顶点重复算 Chapman erfcx
+    vec3 frameLightDir = normalize(viewToWorldDirection(shadowLightPosition));
+    vec3 frameDirectIrr = frameDirectIrradiance(vSkySunDirection.y, vSkyMoonDirection.y);
+    vFrameDirectLight = frameDirectIrr * surfaceDirectTransmittance(vSkyObserverRadius, frameLightDir, vSkySunDirection);
+    float frameMieAm = MIE_SCATTERING_COEFFICIENTS.r
+                     * airMass(vSkyObserverRadius, max(vSkySunDirection.y, 0.0), SKY_NO_HIT, MIE_SCALE_HEIGHT);
+    vFrameSunDiskTrans = vec4(exp(-vSkySunOpticalDepth * DIRECT_TRANSMITTANCE_TAU_SCALE), frameMieAm);
+    vFrameMoonDiskTrans = exp(-vSkyMoonOpticalDepth);
+
 #ifdef CLOUDS_2D
     // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式，使用纯大气天光避免云环境光自反馈）
-    vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
-    vDirectIrradiance = frameDirectIrradiance(vSkySunDirection.y, vSkyMoonDirection.y);
+    vLightDirection = frameLightDir;
+    vDirectIrradiance = frameDirectIrr;
     vCloudTransmittance = cloudDirectTransmittance(vLightDirection, vSkySunDirection);
     vSkyAmbient = cloudSkyAmbient;
 #endif
 #endif
+#else
+    vec2 rectMax = bloomTileRectMax();
 #endif
     vec2 rectUv = quadUv * rectMax;
     pos.xy = (rectUv * 2.0 - 1.0) * pos.w;

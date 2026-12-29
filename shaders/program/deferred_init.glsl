@@ -1,6 +1,7 @@
 // 延迟初始化 pass（deferred1）：解包 gbuffer（colortex4/5）完成不透明几何光照与天空/云绘制，
 // 输出线性主颜色 colortex6 与曝光归一化背景快照 colortex4（供水面折射/SSR）；
 // colortex7 顺序标记已前移至 deferred pass，免除本 pass 全屏读写 colortex7。
+// 天空与地形同 pass 执行以便全 SM 并行排布、避免小占比天空独立 pass 引发尾波空转与额外 colortex6 写带宽；
 // SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV）。
 
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
@@ -15,7 +16,8 @@
 #include "/lib/common/utils/space.glsl"
 #include "/lib/common/utils/noise.glsl"
 #include "/lib/common/pipeline/gbuffer_data.glsl"
-#include "/lib/compat/voxy/scene.glsl"
+#define DH_STAGE_DEFERRED
+#include "/lib/compat/lod/scene.glsl"
 #include "/lib/post/bloom.glsl"
 #include "/lib/post/exposure.glsl"
 #include "/lib/atmosphere/atmosphere.glsl"
@@ -25,7 +27,6 @@
 #include "/lib/lighting/ambient.glsl"
 #include "/program/fullscreen_vsh.glsl"
 #include "/lib/atmosphere/sky.glsl"
-#include "/lib/atmosphere/fog.glsl"
 #include "/lib/atmosphere/clouds.glsl"
 #include "/lib/lighting/caustics.glsl"
 #include "/lib/lighting/shadow.glsl"
@@ -72,8 +73,8 @@ layout(location = 2) out vec4 outMotion;     // colortex31：SR 运动矢量
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(depthtex1, pixel, 0).r;
-#ifdef VOXY
-    // 由 LOD 材质标记区分深度与法线来源（depthtex1 不含 Voxy LOD）
+#ifdef LOD_ACTIVE
+    // 由 LOD 材质标记区分深度与法线来源（depthtex1 不含远景 LOD）
     vec4 lodMaterial = texelFetch(colortex4, pixel, 0);
     vec4 lodAlbedo = unpack2x16To4x8(lodMaterial.rg);
     bool lodSurface = isLodMaterialMarker(lodAlbedo.a);
@@ -82,16 +83,16 @@ void main() {
     // 去抖全视场 UV（天空视线与几何位置重建共用）
     vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
 
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     vec3 surfaceViewPos = vec3(0.0);
     bool lodPositionValid = false;
     if (lodSurface) {
-        lodPositionValid = voxyDepthViewPosition(vxDepthTexOpaque, gl_FragCoord.xy, vJitter, surfaceViewPos);
+        lodPositionValid = lodOpaqueDepthViewPosition(gl_FragCoord.xy, vJitter, surfaceViewPos);
     }
 #endif
     vec3 color;
     bool skyPixel = depth >= 1.0;
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     skyPixel = skyPixel && !lodSurface;
 #endif
     if (skyPixel) {
@@ -105,7 +106,7 @@ void main() {
         color += getStars(skyDirWorld, vSunDirection, vMoonDirection);
 #endif
 #else
-        // 世界视线方向一次归一，供天空 LUT、边界雾、天体与平面云共享
+        // 世界视线方向一次归一，供天空 LUT、边界雾、双层云与天体共享
         vec3 skyDirView = vec3((uv * 2.0 - 1.0) / vec2(gbufferProjection[0].x, gbufferProjection[1].y), -1.0);
         vec3 skyDirWorld = normalize(viewToWorldDirection(skyDirView));
         float skyFogFactor = 0.0;
@@ -119,17 +120,7 @@ void main() {
         vec3 skyBase = getSkyAndHorizonWorld(skyDirWorld, vSunDirection, vMoonDirection, vHorizon,
                                              vSkyLutValid > 0.5, skyFogFactor > 0.0, horizonFogColor);
 
-        // 先对天空与云施加边界雾，再按真实云不透明度叠加天体，避免日晕被雾抹除
-        vec3 sunHalo;
-        vec3 sunDisk = getSunDiskWorld(skyDirWorld, vSunDirection, sunHalo);
-        vec3 celestial = vec3(0.0);
-#ifdef MOON_DISK
-        celestial += getMoonDiskWorld(skyDirWorld, vMoonDirection);
-#endif
-        vec3 stars = vec3(0.0);
-#ifdef STARS
-        stars = getStars(skyDirWorld, vSunDirection, vMoonDirection);
-#endif
+        // 先求值云层再按遮挡门控天体，避免 12 个天体寄存器跨云层步进存活，并在厚云下跳过日月星求值
         float cloudAlpha = 0.0;
 #ifdef CLOUDS_2D
         vec4 cloud = getPlanarCloudsWorld(skyDirWorld, vSunDirection, vLightDirection,
@@ -148,18 +139,41 @@ void main() {
         float haloVis;
         float celestialVis;
         skyCloudCelestialVisibility(cloudAlpha, vSunDirection.y, diskVis, haloVis, celestialVis);
-        color += sunDisk * diskVis + sunHalo * haloVis;
-        color += (celestial + stars * (1.0 - skyFogFactor)) * celestialVis;
+        if (diskVis > 1e-4 || haloVis > 1e-4) {
+            vec3 sunHalo;
+            vec3 sunDisk = getSunDiskWorld(skyDirWorld, vSunDirection, sunHalo);
+            color += sunDisk * diskVis + sunHalo * haloVis;
+        }
+        if (celestialVis > 1e-4) {
+            vec3 celestial = vec3(0.0);
+#ifdef MOON_DISK
+            celestial += getMoonDiskWorld(skyDirWorld, vMoonDirection);
+#endif
+#ifdef STARS
+            celestial += getStars(skyDirWorld, vSunDirection, vMoonDirection) * (1.0 - skyFogFactor);
+#endif
+            color += celestial * celestialVis;
+        }
 #endif // DIM_NO_ATMOSPHERE
     } else {
-        // 解包 gbuffer 几何属性并执行表面着色
-#ifdef VOXY
+        // 尽早发射 gbuffer 读取，利用视角位置/视距/时域抖动 ALU 隐藏 colortex4/5 的 LGSB 延迟
+#ifdef LOD_ACTIVE
         vec4 gAlbedoSpec = lodMaterial;
 #else
         vec4 gAlbedoSpec = texelFetch(colortex4, pixel, 0);
 #endif
         vec4 gNormalLm = texelFetch(colortex5, pixel, 0);
-#ifdef VOXY
+
+#ifdef LOD_ACTIVE
+        // LOD 已由独立深度重建位置，避免重复计算原版投影
+        vec3 viewPos = lodPositionValid ? surfaceViewPos : screenToViewCanonical(uv, depth);
+#else
+        vec3 viewPos = screenToViewCanonical(uv, depth);
+#endif
+        float distWorld = length(viewPos);
+        float dither = temporalBayer64(gl_FragCoord.xy);
+
+#ifdef LOD_ACTIVE
         vec4 gAlbedo = lodAlbedo;
 #else
         vec4 gAlbedo = unpack2x16To4x8(gAlbedoSpec.rg);
@@ -167,26 +181,25 @@ void main() {
         vec3 albedo = srgbToLinear(gAlbedo.rgb);
         float sssStrength = materialSSSStrength(gAlbedo.a);
         vec3 normalView = decodeOctahedral(gNormalLm.rg);
-#ifdef VOXY
+#ifdef LOD_ACTIVE
         if (lodSurface)
-            normalView = normalize(mat3(gbufferModelView) * (mat3(vxModelViewInv) * normalView));
+            normalView = lodNormalToView(normalView);
 #endif
         vec2 lm = remapLightmap(gNormalLm.ba);
-#ifdef VOXY
+#ifdef LOD_ACTIVE
         // 缺失 LOD 深度时无法求阴影位置，回退光照贴图着色保留有效颜色
         if (lodSurface && !lodPositionValid) {
             color = forwardLightmapShade(albedo, lm, vSkyAmbient);
         } else
 #endif
         {
-#ifdef VOXY
-            // LOD 已由独立深度重建位置，避免重复计算原版投影
-            vec3 viewPos = lodPositionValid ? surfaceViewPos : screenToViewCanonical(uv, depth);
+#ifdef PBR_MATERIALS
+            vec4 specMap = unpack2x16To4x8(gAlbedoSpec.ba);
 #else
-            vec3 viewPos = screenToViewCanonical(uv, depth);
+            vec4 specMap = vec4(0.0);
 #endif
-            color = shadeSurface(albedo, normalView, lm, viewPos, vDirectTransmittance, sssStrength,
-                                 unpack2x16To4x8(gAlbedoSpec.ba));
+            color = shadeSurface(albedo, normalView, lm, viewPos, distWorld, dither,
+                                 vDirectTransmittance, sssStrength, specMap);
         }
     }
 
@@ -195,8 +208,8 @@ void main() {
     vec4 entityMotion = texelFetch(colortex31, pixel, 0);
     outMotion = entityMotion.b > 0.5 ? entityMotion
               : vec4(
-#ifdef VOXY
-                  lodPositionValid ? voxySceneMotionVector(uv, surfaceViewPos) :
+#ifdef LOD_ACTIVE
+                  lodPositionValid ? lodSceneMotionVector(uv, surfaceViewPos) :
 #endif
                   srSceneMotionVector(uv, depth), 0.0, 1.0);
 #endif

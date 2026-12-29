@@ -40,19 +40,17 @@ float adjustDawnTargetExposure(float target, float phase, float dawn) {
     return target;
 }
 
-// 曝光域指数时间适应；首帧或无效历史直接采用目标值。
-float adaptedExposure(float target) {
-    float prev = texelFetch(colortex7, exposureTexel(), 0).r;
-    if (prev <= 0.0) return target;
-    return mix(prev, target, 1.0 - exp(-frameTime * AUTO_EXPOSURE_RATE));
-}
-
 // 返回 vec2(本帧新曝光, 上帧实际生效曝光)，供 colortex7.rg 同步存储以便 TAA 历史曝光重映射。
 vec2 adaptedExposurePair(float target) {
     float prevRaw = texelFetch(colortex7, exposureTexel(), 0).r;
-    float prevUsed = (prevRaw > 1e-4 && prevRaw < 1e4) ? prevRaw : 1.0;
-    float curr = prevRaw <= 0.0 ? target : mix(prevRaw, target, 1.0 - exp(-frameTime * AUTO_EXPOSURE_RATE));
-    return vec2(curr, prevUsed);
+    // 与全屏顶点阶段的曝光有效区间一致，异常历史不可参与插值。
+    if (!(prevRaw > 1e-4 && prevRaw < 1e4)) return vec2(target, 1.0);
+    float curr = mix(prevRaw, target, 1.0 - exp(-frameTime * AUTO_EXPOSURE_RATE));
+    return vec2(curr, prevRaw);
+}
+
+float adaptedExposure(float target) {
+    return adaptedExposurePair(target).x;
 }
 
 // 读取已适应的曝光系数。

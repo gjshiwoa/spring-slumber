@@ -1,6 +1,6 @@
 // Voxy 半透明层合成：深度遮挡检测、水面着色接入与玻璃 alpha 混合
 // 依赖：constants / uniforms / packing / color / space / noise / gbuffer_data /
-//   compat/voxy/scene / lighting/ambient / water/surface
+//   compat/lod/scene / lighting/ambient / water/surface
 #ifndef LIB_COMPAT_VOXY_TRANSLUCENT_GLSL
 #define LIB_COMPAT_VOXY_TRANSLUCENT_GLSL
 #if defined(VOXY) && defined(STAGE_FRAGMENT)
@@ -8,8 +8,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
                              vec3 sunDirection, vec3 moonDirection, vec3 lightDirection,
                              vec3 horizon, float skyLutValid, vec3 directLight,
                              vec4 sunDiskTrans, vec3 moonDiskTrans,
-                             vec3 skyAmbient, float snapshotDecodeScale,
-                             vec4 capMorphCS) {
+                             vec3 skyAmbient, float snapshotDecodeScale) {
     ivec2 pixel = ivec2(bufferPx);
     vec4 detail = texelFetch(colortex17, pixel, 0);
     // 跳过清屏与无效深度
@@ -24,7 +23,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
         vec2 uv = applyInverseJitter(bufferPx / vec2(viewWidth, viewHeight), jitterUv);
         bgViewPos = screenToViewCanonical(uv, bgDepth);
     }
-    bool bgValid = voxyOpaqueBackgroundPosition(bufferPx, jitterUv, bgDepth, bgViewPos);
+    bool bgValid = lodOpaqueBackgroundPosition(bufferPx, jitterUv, bgDepth, bgViewPos);
     if (bgValid && -viewPos.z > -bgViewPos.z + 0.01) return color;
 
     vec4 texcolor = texelFetch(colortex16, pixel, 0);
@@ -32,8 +31,8 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
     if (detail.b < 0.0) {
         vec3 normalW = normalize(mat3(vxModelViewInv) * decodeOctahedral(detail.rg));
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
-            lightDirection, horizon, skyLutValid, directLight, sunDiskTrans, moonDiskTrans, skyAmbient,
-            snapshotDecodeScale, jitterUv, normalW, capMorphCS);
+            lightDirection, horizon, skyLutValid, directLight, sunDiskTrans, moonDiskTrans,
+            skyAmbient, snapshotDecodeScale, jitterUv, normalW);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);
         color = mix(color, lit, texcolor.a);

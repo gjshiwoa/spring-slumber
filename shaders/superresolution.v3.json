@@ -14,7 +14,7 @@
                 },
                 "inputs": {
                     "color":          { "enabled": true, "src": "autotex6",       "region": [0, 0, -1, -1] },
-#ifdef VOXY
+#if defined(VOXY) || defined(DISTANT_HORIZONS)
                     "depth":          { "enabled": true, "src": "autotex20",      "region": [0, 0, -1, -1] },
 #else
                     "depth":          { "enabled": true, "src": "noTranslucentDepthtex", "region": [0, 0, -1, -1] },

@@ -48,8 +48,7 @@ const float WATER_MOON_DISK_INNER = 1.0 - cos(MOON_DISK_RADIUS);
 #endif
 #endif
 
-// SSR 命中段雾化：水下走解耦吸收与方向水雾，水上按命中点高度分水雾吸收或沿折线全长施轻量大气/边界雾。
-// 复用 surfaceDist 与 waterSampleSkyLutReuse，避免内联完整 getSkyColorWorld / boundaryFogColor 推高寄存器水位。
+// SSR 命中段雾化：水下走解耦吸收与方向水雾，水上按命中点高度分水雾吸收或沿折线全长复用大气/边界雾统一实现。
 void waterReflectionHitFog(inout vec3 color, vec3 surfaceViewPos, float surfaceDist, float surfaceWorldY,
                            vec3 hitViewPos, vec2 lm,
                            vec3 sunDirWorld, vec3 moonDirWorld, vec3 lightDirWorld, vec3 horizon, bool lutValid,
@@ -93,7 +92,27 @@ void waterReflectionHitFog(inout vec3 color, vec3 surfaceViewPos, float surfaceD
                 float fogFactor = distFade * zenithFactor;
                 fogFactor *= fogFactor;
                 if (fogFactor > 0.0) {
-                    vec3 fogColor = getBoundaryFogColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
+                    // 轻量地平线 LUT 采样：复用 waterSampleSkyLutReuse，免引入第二份 dawnFan log2/sqrt 与完整天色回退链
+                    vec3 fogColor;
+                    if (lutValid) {
+                        vec2 invAux4 = 1.0 / vec2(viewWidth, viewHeight);
+                        vec2 lutOrigin = vec2(float(SKYVIEW_LUT_ORIGIN_X), 0.0) * invAux4;
+                        vec2 lutHalfSize = vec2(float(SKYVIEW_LUT_W), float(SKYVIEW_LUT_H)) * invAux4;
+                        vec4 moonRect = vec4(lutOrigin, lutHalfSize);
+                        vec4 sunRect  = vec4(lutOrigin + vec2(0.0, lutHalfSize.y), lutHalfSize);
+                        bool hasSun  = sunDirWorld.y  > SKY_LIGHT_MIN_HEIGHT;
+                        bool hasMoon = moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT;
+                        float fogY = fogElevation(dirWorld.y, horizon);
+                        float fogZenith = fogY == -horizon.x ? 0.5 : skyViewLutZenithParam(vec3(0.0, fogY, 0.0), horizon);
+                        float sunAzim  = hasSun  ? skyViewLutAzimuthParam(dirWorld, sunDirWorld)  : 0.0;
+                        float moonAzim = hasMoon ? skyViewLutAzimuthParam(dirWorld, moonDirWorld) : 0.0;
+                        fogColor = waterSampleSkyLutReuse(sunRect, moonRect, hasSun, hasMoon,
+                                                          sunAzim, moonAzim, fogZenith,
+                                                          vec3(dirWorld.x, fogY, dirWorld.z), sunDirWorld, true)
+                                 + skyAirglow(fogY, sunDirWorld.y);
+                    } else {
+                        fogColor = skyAmbient / PI;
+                    }
                     color = mix(color, fogColor, fogFactor);
                 }
 #endif
@@ -117,11 +136,8 @@ vec3 waterReflectedCelestialDisk(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWo
 
     vec3 result = vec3(0.0);
     if (sunDirWorld.y > SKY_LIGHT_MIN_HEIGHT) {
-        float diskRain = celestialRainFactor(SUN_DISK_RAIN_FADE);
-        float haloRain = celestialRainFactor(SUN_HALO_RAIN_FADE);
-        float diskRain2 = diskRain * diskRain;
-        float diskRainVis = diskRain2 * diskRain2;
-        float haloRainVis = haloRain * haloRain;
+        float diskRainVis = celestialDiskRainVis(SUN_DISK_RAIN_FADE);
+        float haloRainVis = celestialHaloRainVis(SUN_HALO_RAIN_FADE);
         float mu = dot(reflDirW, sunDirWorld);
         float d = 1.0 - mu;
         if ((diskRainVis > 0.0 || haloRainVis > 0.0) && d <= WATER_SUN_HALO_OUTER) {
@@ -136,20 +152,14 @@ vec3 waterReflectedCelestialDisk(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWo
                                      vec3(1.0 / DIRECT_TRANSMITTANCE_TAU_SCALE));
                 vec3 halo = SOLAR_IRRADIANCE * haloTrans
                           * (sunDiskTrans.a * deltaPhase * SKY_BRIGHTNESS * edgeFade * horFade * haloRainVis);
-                if (dawnMask > 0.0) {
-                    float haloEnergy = dot(halo, vec3(0.2126, 0.7152, 0.0722));
-                    float lift = smoothstep(-0.005, 0.045, reflDirW.y);
-                    vec3 dawnHaloTint = mix(vec3(1.0), SKY_DAWN_AMBER, dawn);
-                    halo = mix(halo, dawnHaloTint * haloEnergy * (0.04 + 0.18 * lift), dawnMask);
-                }
+                halo = applyDawnSunHaloGrade(halo, reflDirW.y, dawn, dawnMask);
                 result += halo * haloVis;
             }
 
             if (diskRainVis > 0.0 && d <= WATER_SUN_DISK_OUTER && reflDirW.y >= -horizon.x) {
                 float disk = 1.0 - smoothstep(WATER_SUN_DISK_INNER, WATER_SUN_DISK_OUTER,
                                               d * (1.0 + 1.45 * dawnMask));
-                float elevRamp = smoothstep(0.0, 0.32, max(reflDirW.y, 0.0));
-                float horizonDim = (0.025 + 0.975 * (elevRamp * elevRamp)) * (1.0 - 0.965 * dawnMask);
+                float horizonDim = sunDiskHorizonDim(reflDirW.y, dawnMask);
                 result += SOLAR_IRRADIANCE * sunDiskTrans.rgb
                         * (SUN_DISK_BRIGHTNESS * horizonDim * disk * diskVis * diskRainVis);
             }
@@ -157,9 +167,7 @@ vec3 waterReflectedCelestialDisk(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWo
     }
 #ifdef MOON_DISK
     if (moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT) {
-        float moonRain = celestialRainFactor(MOON_DISK_RAIN_FADE);
-        float moonRain2 = moonRain * moonRain;
-        float moonRainVis = moonRain2 * moonRain2;
+        float moonRainVis = celestialDiskRainVis(MOON_DISK_RAIN_FADE);
         float dm = 1.0 - dot(reflDirW, moonDirWorld);
         if (moonRainVis > 0.0 && dm <= WATER_MOON_DISK_OUTER && reflDirW.y >= -horizon.x) {
             float disk = 1.0 - smoothstep(WATER_MOON_DISK_INNER, WATER_MOON_DISK_OUTER, dm);
@@ -191,8 +199,8 @@ vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWor
     }
 #endif
 
-    // 仅查询一次 gaux4 尺寸并复用主天空与边界雾的日/月方位参数
-    vec2 invAux4 = 1.0 / vec2(textureSize(gaux4, 0));
+    // 直接使用全屏缓冲尺寸倒数（colortex7 恒为全屏），免去片元 TXQ textureSize 查询
+    vec2 invAux4 = 1.0 / vec2(viewWidth, viewHeight);
     vec2 lutOrigin = vec2(float(SKYVIEW_LUT_ORIGIN_X), 0.0) * invAux4;
     vec2 lutHalfSize = vec2(float(SKYVIEW_LUT_W), float(SKYVIEW_LUT_H)) * invAux4;
     vec4 moonRect = vec4(lutOrigin, lutHalfSize);
@@ -224,8 +232,8 @@ vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWor
 
     float cloudAlpha = 0.0;
 #ifdef CLOUDS_2D
-    if (skyLutValid && fogFactor < 0.999) {
-        vec2 oct = encodeOctahedral(reflDirW);
+    if (skyLutValid && fogFactor < 0.999 && reflDirW.y > 0.0) {
+        vec2 oct = encodeHemiOctahedralY(reflDirW);
         vec2 cloudUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
                             lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)))
                      * (float(SKYBOX_LUT_SIZE) * invAux4);
@@ -246,13 +254,13 @@ vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWor
 #endif // DIM_NO_ATMOSPHERE
 }
 
-// 反射天空回退兼容包装（供 deferred_ssr 等无需云透过率输出的调用方使用）。
+// 反射天空回退兼容包装（供 deferred_ssr 等无需镜中日月盘与云透过率的调用方使用）。
 vec3 waterSkyReflection(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWorld,
                         vec3 horizon, bool skyLutValid, float sunVisibility) {
     float dummyVis;
     return waterSkyReflectionDetailed(reflDirW, sunDirWorld, moonDirWorld,
                                       horizon, skyLutValid, vec4(0.0), vec3(0.0),
-                                      sunVisibility, 1.0, dummyVis);
+                                      sunVisibility, 0.0, dummyVis);
 }
 
 #endif

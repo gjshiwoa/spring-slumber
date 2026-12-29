@@ -119,6 +119,9 @@ vec2 taaJitterSample() {
 vec2 renderRegionSize() {
 #ifdef SR_UPSCALE
     return max(SRScaledViewportSize, vec2(1.0));
+#elif defined(TAAU) && defined(VOXY)
+    // Voxy 按整数视口光栅化，原版几何和全屏子区域须落在同一像素网格。
+    return max(floor(vec2(viewWidth, viewHeight) * EFFECTIVE_RENDER_SCALE), vec2(1.0));
 #elif defined(TAAU)
     return vec2(viewWidth, viewHeight) * EFFECTIVE_RENDER_SCALE;
 #else
@@ -127,7 +130,7 @@ vec2 renderRegionSize() {
 }
 
 vec2 renderRegionScale() {
-#ifdef SR_UPSCALE
+#if defined(SR_UPSCALE) || (defined(TAAU) && defined(VOXY))
     return renderRegionSize() / vec2(viewWidth, viewHeight);
 #elif defined(TAAU)
     return vec2(EFFECTIVE_RENDER_SCALE);

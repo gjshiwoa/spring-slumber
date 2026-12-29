@@ -15,10 +15,9 @@
 #ifdef VOXY
 #include "/lib/atmosphere/atmosphere.glsl"
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
-#define FULLSCREEN_WATER_WAVES
 #define FULLSCREEN_WATER_CELESTIAL
 #include "/lib/common/pipeline/gbuffer_data.glsl"
-#include "/lib/compat/voxy/scene.glsl"
+#include "/lib/compat/lod/scene.glsl"
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
 #include "/lib/water/waves.glsl"
@@ -53,7 +52,6 @@ flat in vec3 vSkyAmbient;
 flat in vec3 vHorizon;
 flat in float vExposure;
 flat in float vSkyLutValid;
-flat in vec4 vWaveCapCS;
 #endif
 
 void main() {
@@ -70,7 +68,7 @@ void main() {
         gl_FragCoord.xy, vJitter, vSunDirection, vMoonDirection, vLightDirection,
         vHorizon, vSkyLutValid, vDirectIrradiance * vDirectTransmittance,
         sunDiskTrans, moonDiskTrans, vSkyAmbient,
-        WATER_BG_SNAPSHOT_HEADROOM / max(vExposure, 1e-5), vWaveCapCS);
+        WATER_BG_SNAPSHOT_HEADROOM / max(vExposure, 1e-5));
     outColor = vec4(color, 1.0);
     outSnapshot = vec4(clamp(color * vExposure / WATER_BG_SNAPSHOT_HEADROOM, 0.0, 1.0), 1.0);
 #else

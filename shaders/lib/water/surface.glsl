@@ -1,6 +1,6 @@
 // 前向水面主着色：去抖、视差、切空间波面法线、水深衰减折射、指数水雾与浪尖 SSS、SSR 与全路径波光（仅片段阶段）。
 // 依赖：water/{waves,fog,ssr,reflection}.glsl、atmosphere/{sky,aerial}.glsl、
-// lighting/ambient.glsl、constants.glsl、uniforms.glsl、utils/{color,noise,space}.glsl；VOXY 另需 compat/voxy/scene.glsl。
+// lighting/ambient.glsl、constants.glsl、uniforms.glsl、utils/{color,noise,space}.glsl；启用 LOD 另需 compat/lod/scene.glsl。
 #ifndef LIB_WATER_SURFACE_GLSL
 #define LIB_WATER_SURFACE_GLSL
 
@@ -10,13 +10,11 @@
 const float WAVE_REFL_PARA_INV_SPAN = 1.0 / (WAVE_REFL_PARA_FILTER_HIGH - WAVE_REFL_PARA_FILTER_LOW);
 
 // 水面主着色入口，返回线性 HDR 颜色。
-// bgDecode 为背景快照（gaux1）曝光解码系数；faceNormalW 为未定向的几何面世界法线；
-// capMorphCS 为顶点预计算的 2 级毛细风纹演化相位 (cos0, sin0, cos1, sin1)。
+// bgDecode 为背景快照（gaux1）曝光解码系数；faceNormalW 为未定向的几何面世界法线。
 vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
                        vec3 sunDirWorld, vec3 moonDirWorld, vec3 lightDirWorld, vec3 horizon,
                        float skyLutValid, vec3 directLight, vec4 sunDiskTrans, vec3 moonDiskTrans,
-                       vec3 skyAmbient, float bgDecode, vec2 jitterUv, vec3 faceNormalW,
-                       vec4 capMorphCS) {
+                       vec3 skyAmbient, float bgDecode, vec2 jitterUv, vec3 faceNormalW) {
     // 尽早发射中心背景深度读取，利用随后的去抖与坐标变换隐藏 depthtex1 LGSB 延迟。
     float centerBgDepth = texelFetch(depthtex1, ivec2(gl_FragCoord.xy), 0).r;
 
@@ -31,7 +29,11 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     if (isHorizontal) {
         vec3 dejitDir = normalize(screenToViewCanonical(centerFullUv, 1.0));
         float s = dot(upV, viewPos) / dot(upV, dejitDir);
+#ifdef LOD_ACTIVE
+        float planarLimit = lodBoundaryDistance() * 4.0;
+#else
         float planarLimit = far * 4.0;
+#endif
         if (s > 0.0 && s < planarLimit) viewPos = dejitDir * s;
     }
 
@@ -40,7 +42,33 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     vec3 relWorldShadow = viewToRelativeWorld(viewPos);
     vec3 worldPos = relWorldShadow + cameraPosition;
 
-    // 直射可见性提前至波浪计算前发射（relWorldShadow 不受视差影响），用波浪 ALU 免费隐藏 shadowtex1 延迟。
+    // 将几何面法线统一朝向空气侧，供切面定基、折射扰动与 SSR 起点推离使用。
+    if ((dot(faceNormalW, viewDirW) < 0.0) == underwater) faceNormalW = -faceNormalW;
+    vec3 faceNormalView = isHorizontal ? (faceNormalW.y >= 0.0 ? upV : -upV) : (mat3(gbufferModelView) * faceNormalW);
+
+    // 非水平面切空间坐标（仅瀑布/斜坡计算一次），统一单路径提前发射风斑遮罩与直射阴影以掩盖 LGSB 延迟。
+    vec2 nonHorizCoord = vec2(0.0);
+    vec2 dirPara;
+    if (isHorizontal) {
+        vec2 viewHoriz = viewDirW.xz;
+        float viewHorizLen = length(viewHoriz);
+        dirPara = viewHorizLen > 1e-4 ? viewHoriz / viewHorizLen : vec2(1.0, 0.0);
+    } else {
+        vec3 faceTanU = normalize(vec3(-faceNormalW.z, 0.0, faceNormalW.x));
+        vec3 faceTanV = cross(faceTanU, faceNormalW);
+        nonHorizCoord = vec2(dot(worldPos, faceTanU), dot(worldPos, faceTanV));
+        vec3 viewTanProj = viewDirW - faceNormalW * dot(viewDirW, faceNormalW);
+        vec2 viewTan2 = vec2(dot(viewTanProj, faceTanU), dot(viewTanProj, faceTanV));
+        float viewTan2Len = length(viewTan2);
+        dirPara = viewTan2Len > 1e-4 ? viewTan2 / viewTan2Len : vec2(0.0, 1.0);
+    }
+#ifdef WAVE_ROUGHNESS_MASK
+    vec2 maskUv0;
+    vec2 maskUv1;
+    waterWaveRoughnessMaskUvs((isHorizontal ? worldPos.xz : nonHorizCoord) * WAVE_FREQUENCY, maskUv0, maskUv1);
+    vec4 maskM0 = textureLod(noisetex, maskUv0, 0.0);
+    vec4 maskM1 = textureLod(noisetex, maskUv1, 0.0);
+#endif
     float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);
     skyGate *= skyGate;
     skyGate *= skyGate;
@@ -51,26 +79,14 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     }
 #endif
 
-    // 将几何面法线统一朝向空气侧，供波面定基、折射扰动与 SSR 起点推离使用。
-    if ((dot(faceNormalW, viewDirW) < 0.0) == underwater) faceNormalW = -faceNormalW;
-    vec3 faceNormalView = isHorizontal ? (faceNormalW.y >= 0.0 ? upV : -upV) : (mat3(gbufferModelView) * faceNormalW);
-
     // 消费预发射的中心不透明背景深度：同时驱动浅岸折射深度衰减、近岸抑波，并供折射守卫直接复用距离与坐标。
     vec3 centerBgViewPos = screenToViewCanonical(centerFullUv, centerBgDepth);
     bool centerBgValid = centerBgDepth < 1.0;
-#ifdef VOXY
-    centerBgValid = voxyOpaqueBackgroundPosition(gl_FragCoord.xy, jitterUv, centerBgDepth, centerBgViewPos);
+#ifdef LOD_ACTIVE
+    centerBgValid = lodOpaqueBackgroundPosition(gl_FragCoord.xy, jitterUv, centerBgDepth, centerBgViewPos);
 #endif
     float centerBgDist = length(centerBgViewPos);
     float centerDeep = centerBgValid ? max(centerBgDist - distWorld, 0.0) : WATER_REFRACTION_DEPTH_FADE;
-
-    // 构造切面正交基：水平面直接沿世界 XZ，瀑布 / 竖直流面构造水平切线 + 沿坡向上副切线。
-    vec3 faceTanU = vec3(1.0, 0.0, 0.0);
-    vec3 faceTanV = vec3(0.0, 0.0, 1.0);
-    if (!isHorizontal) {
-        faceTanU = normalize(vec3(-faceNormalW.z, 0.0, faceNormalW.x));
-        faceTanV = cross(faceTanU, faceNormalW);
-    }
 
     // 解析各向异性像素足迹：天然耦合视距、掠视余弦与 TAAU/SR 渲染分辨率，统一原版与 Voxy 水面。
     float ndotv = abs(dot(viewDirW, faceNormalW));
@@ -78,17 +94,6 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     float pixelWorld = distWorld * (2.0 / max(abs(gbufferProjection[1][1]) * renderH, 1.0));
     float waveFpPerp = pixelWorld;
     float waveFpPara = pixelWorld / max(ndotv, WAVE_FOOTPRINT_NDOTV_MIN);
-    vec2 dirPara;
-    if (isHorizontal) {
-        vec2 viewHoriz = viewDirW.xz;
-        float viewHorizLen = length(viewHoriz);
-        dirPara = viewHorizLen > 1e-4 ? viewHoriz / viewHorizLen : vec2(1.0, 0.0);
-    } else {
-        vec3 viewTanProj = viewDirW - faceNormalW * dot(viewDirW, faceNormalW);
-        vec2 viewTan2 = vec2(dot(viewTanProj, faceTanU), dot(viewTanProj, faceTanV));
-        float viewTan2Len = length(viewTan2);
-        dirPara = viewTan2Len > 1e-4 ? viewTan2 / viewTan2Len : vec2(0.0, 1.0);
-    }
     vec2 dirPerp = vec2(-dirPara.y, dirPara.x);
     vec2 waveFpPerpVec = dirPerp * waveFpPerp;
     vec2 waveFpParaVec = dirPara * waveFpPara;
@@ -106,14 +111,13 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     vec2 macroWarp = vec2(0.0);
     vec2 packetEnv = vec2(1.0);
 #ifdef WAVE_ROUGHNESS_MASK
-    vec2 maskCoord = isHorizontal ? worldPos.xz : vec2(dot(worldPos, faceTanU), dot(worldPos, faceTanV));
     float maskCapScale;
-    waveAmp *= waterWaveRoughnessMask(maskCoord * WAVE_FREQUENCY, maskCapScale, macroWarp, packetEnv);
+    waveAmp *= waterWaveRoughnessMaskDecode(maskM0, maskM1, maskCapScale, macroWarp, packetEnv);
     capAmpScale *= maskCapScale;
 #endif
     float capAmp = baseWaveAmp * capAmpScale;
 
-    // 统一预计算前 3 级主涌足迹权重，供单步视差与法线求值共享（消除 hasFpCache 分支与多步展开膨胀）。
+    // 统一预计算前 2 级主涌足迹权重，供单步视差与法线求值共享（消除 hasFpCache 分支与多步展开膨胀）。
     float fpWCache[WAVE_PARALLAX_OCTAVES];
     waterPrecomputeSwellFpWeights(waveFpPerpVec, waveFpParaVec, fpWCache);
 #ifdef WAVE_PARALLAX
@@ -149,15 +153,24 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     // 波面解析法线：水平面沿世界 XZ（叠加大尺度平滑风场扭曲破除重复感），瀑布沿切平面自上而下流淌。
     vec2 waveCoord = isHorizontal
                    ? worldPos.xz
-                   : vec2(dot(worldPos, faceTanU), dot(worldPos, faceTanV) + frameTimeCounter * WATER_FALL_FLOW_SPEED);
+                   : vec2(nonHorizCoord.x, nonHorizCoord.y + frameTimeCounter * WATER_FALL_FLOW_SPEED);
+    float surfaceWorldY = worldPos.y;
     float waveResolved;
     float waveCrest;
     vec2 longSlope;
     vec3 waveNormal = waterWaveNormalAniso(waveCoord, macroWarp, waveAmp, capAmp, waveFpPerpVec, waveFpParaVec, packetEnv,
-                                           fpWCache, capMorphCS, waveResolved, waveCrest, longSlope);
-    vec3 normalW = isHorizontal
-                 ? normalize(faceNormalW + (waveNormal - vec3(0.0, 1.0, 0.0)))
-                 : normalize(faceTanU * waveNormal.x + faceNormalW * waveNormal.y + faceTanV * waveNormal.z);
+                                           fpWCache, waveResolved, waveCrest, longSlope);
+    vec3 normalW;
+    vec3 bodyNormal;
+    if (isHorizontal) {
+        normalW = normalize(faceNormalW + (waveNormal - vec3(0.0, 1.0, 0.0)));
+        bodyNormal = normalize(vec3(faceNormalW.x - longSlope.x, faceNormalW.y, faceNormalW.z - longSlope.y));
+    } else {
+        vec3 faceTanU = normalize(vec3(-faceNormalW.z, 0.0, faceNormalW.x));
+        vec3 faceTanV = cross(faceTanU, faceNormalW);
+        normalW = normalize(faceTanU * waveNormal.x + faceNormalW * waveNormal.y + faceTanV * waveNormal.z);
+        bodyNormal = normalize(faceNormalW - faceTanU * longSlope.x - faceTanV * longSlope.y);
+    }
 
 #ifdef DIM_NO_DIRECT_LIGHT
     vec3 directIrradianceLit = vec3(0.0);
@@ -180,74 +193,88 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     vec2 offsetUv = perturbV.xy * (refractSign * WATER_REFRACTION_STRENGTH * refractDepthScale / (distWorld + 0.5));
     vec2 offsetPx = offsetUv * (renderH * WATER_REFRACTION_MAX
                   * inversesqrt(dot(offsetUv, offsetUv) + WATER_REFRACTION_MAX * WATER_REFRACTION_MAX));
-    vec2 samplePx = gl_FragCoord.xy;
-    float bgDist = centerBgDist;
-    if (dot(offsetPx, offsetPx) > WATER_REFRACTION_MIN_OFFSET_SQ) {
-        vec2 candPx = clamp(gl_FragCoord.xy + offsetPx, vec2(0.5), regionMax);
-        vec2 sampleFullUv = applyInverseJitter(candPx / viewSize, jitterUv);
-        float bgDepth = texelFetch(depthtex1, ivec2(candPx), 0).r;
-        vec3 bgViewPos = screenToViewCanonical(sampleFullUv, bgDepth);
-        bool bgValid = bgDepth < 1.0;
-#ifdef VOXY
-        bgValid = voxyOpaqueBackgroundPosition(candPx, jitterUv, bgDepth, bgViewPos);
-#endif
-        // 折射有效性守卫：直接在观察空间沿几何面法线判定背景侧向（免逆视图变换与归一化），拒收时复用中心像素与距离。
-        float bgDirN = dot(bgViewPos - viewPos, faceNormalView);
-        if (!bgValid || (underwater ? bgDirN >= 0.01 : bgDirN <= -0.01)) {
-            samplePx = candPx;
-            bgDist = length(bgViewPos);
-        }
-    }
-    // 提前发射背景快照（gaux1）读取，并用下方不依赖背景色的水雾与 SSS 计算隐藏其 LGSB 延迟。
-    vec3 bgSampleRaw = textureLod(gaux1, samplePx / viewSize, 0.0).rgb;
+    // 并发投机发射折射深度与候选背景色（90%+ 像素通过折射守卫，将两次串行 LGSB 折叠为一次），
+    // 并利用下方不依赖水深与背景色的水体光照 ALU 隐藏两者延迟。
+    bool doRefract = dot(offsetPx, offsetPx) > WATER_REFRACTION_MIN_OFFSET_SQ;
+    vec2 candPx = doRefract ? clamp(gl_FragCoord.xy + offsetPx, vec2(0.5), regionMax) : gl_FragCoord.xy;
+    float candBgDepth = doRefract ? texelFetch(depthtex1, ivec2(candPx), 0).r : centerBgDepth;
+    vec3 candBgColor = textureLod(gaux1, candPx / viewSize, 0.0).rgb;
 
-    // 水上视角指数吸收、水体散射、逆光浪尖透光（SSS）与方块光散射（水下雾由 composite_fog 整屏结算）。
-    float deep = max(bgDist - distWorld, 0.0);
-    vec3 color;
+    // 预计算不依赖折射水深的水体基色与散射光照，填满纹理访存延迟窗口。
 #ifdef WATER_FOG
+    vec3 fogBase = vec3(0.0);
+    vec3 fogLit = vec3(0.0);
     if (!underwater) {
         vec3 biomeLin = srgbToLinear(waterColorSrgb);
         biomeLin = mix(vec3(rgbToLuma(biomeLin)), biomeLin, WATER_FOG_BIOME_SAT);
-        vec3 fogBase = clamp(mix(WATER_FOG_COLOR, biomeLin, WATER_FOG_BIOME_MIX),
-                             vec3(0.0), vec3(1.0));
+        fogBase = clamp(mix(WATER_FOG_COLOR, biomeLin, WATER_FOG_BIOME_MIX),
+                        vec3(0.0), vec3(1.0));
         fogBase = waterRainDesatColor(fogBase);
-        // 水体受光跟随视差使用的三层主浪，细纹留给界面反射与折射。
-        vec3 bodyNormal = normalize(faceNormalW - faceTanU * longSlope.x - faceTanV * longSlope.y);
+        // 水体受光跟随前 3 层主浪，细纹留给界面反射与折射（bodyNormal 已提前求好，免 faceTanU/V 跨越存活）。
         float sunNdl = clamp(dot(bodyNormal, lightDirWorld), 0.0, 1.0);
         float sunLift = mix(1.0, sunNdl * sunNdl * sunNdl, WATER_DIFFUSE_STRENGTH);
         float skyCrestShade = mix(WATER_CREST_SKY_MIN, WATER_CREST_SKY_MAX, waveCrest);
-        vec3 fogLit = waterFogLitColor(fogBase, directIrradianceLit * sunLift, skyAmbient * skyCrestShade,
-                                       WATER_FOG_SUN_SCALE, WATER_FOG_SKY_SCALE, WATER_FOG_BRIGHTNESS)
-                    * clamp(lm.y, 0.0, 1.0);
+        fogLit = waterFogLitColor(fogBase, directIrradianceLit * sunLift, skyAmbient * skyCrestShade,
+                                  WATER_FOG_SUN_SCALE, WATER_FOG_SKY_SCALE, WATER_FOG_BRIGHTNESS)
+               * clamp(lm.y, 0.0, 1.0);
         // 方块光水体散射：柔和点亮夜晚灯火河道与地下溶洞水潭
         float blockLight = lm.x * lm.x;
         blockLight *= blockLight;
         fogLit += fogBase * TORCHLIGHT_COLOR * (blockLight * WATER_FOG_TORCH_SCALE);
+    }
+#endif
+
+    // 折射有效性守卫：直接在观察空间沿几何面法线判定背景侧向；仅在极少数拒收边缘像素回退采样中心背景。
+    vec3 bgSampleRaw = candBgColor;
+    float bgDist = centerBgDist;
+    if (doRefract) {
+        vec2 sampleFullUv = applyInverseJitter(candPx / viewSize, jitterUv);
+        vec3 bgViewPos = screenToViewCanonical(sampleFullUv, candBgDepth);
+        bool bgValid = candBgDepth < 1.0;
+#ifdef LOD_ACTIVE
+        bgValid = lodOpaqueBackgroundPosition(candPx, jitterUv, candBgDepth, bgViewPos);
+#endif
+        float bgDirN = dot(bgViewPos - viewPos, faceNormalView);
+        if (!bgValid || (underwater ? bgDirN >= 0.01 : bgDirN <= -0.01)) {
+            bgDist = length(bgViewPos);
+        } else {
+            bgSampleRaw = textureLod(gaux1, gl_FragCoord.xy / viewSize, 0.0).rgb;
+        }
+    }
+
+    // 水上视角指数吸收、水体散射与逆光浪尖透光（SSS）（水下雾由 composite_fog 整屏结算）。
+    float deep = max(bgDist - distWorld, 0.0);
+    vec3 color;
+#ifdef WATER_FOG
+    if (!underwater) {
 
         vec3 transmit = exp(-(vec3(1.0) - fogBase) * deep * WATER_FOG_TRANSMIT);
         float mistFactor = 1.0 - exp(-deep / WATER_MIST_VISIBILITY);
 
-        // 逆光穿过浪脊，保留侧向散射；日出时按入水能量收束。
-        float sunCos = clamp(lightDirWorld.y, 0.0, 1.0);
-        float sunOmc = 1.0 - sunCos;
-        float sunOmc2 = sunOmc * sunOmc;
-        float sunEnter = sunCos * (1.0 - (WATER_F0 + (1.0 - WATER_F0) * (sunOmc2 * sunOmc2 * sunOmc)));
-        vec3 normalSlope = bodyNormal - faceNormalW * dot(bodyNormal, faceNormalW);
-        vec3 sssLight = normalize(vec3(lightDirWorld.x, lightDirWorld.y * WATER_SSS_SUN_Y_SCALE, lightDirWorld.z));
-        vec3 sssDir = normalize(sssLight - normalSlope * WATER_SSS_DISTORT);
-        float sssCos = clamp(dot(viewDirW, sssDir), -1.0, 1.0);
-        float sssPhase = mix(0.72, waterUwPhaseHG(sssCos, WATER_SSS_PHASE_G), 0.58);
-        float sssGrazing = 1.0 - smoothstep(0.24, 0.85, abs(viewDirW.y));
-        // 浪高只限定透光区域，局部坡面须同时朝向视点、背向光源。
-        vec3 shoulder = mix(normalSlope, normalW - faceNormalW * dot(normalW, faceNormalW), 0.35);
-        float frontSlope = smoothstep(0.0, 0.13, dot(shoulder, -viewDirW));
-        float backLight = smoothstep(0.0, 0.09, -dot(shoulder, lightDirWorld));
-        float sssWave = smoothstep(0.22, 0.72, waveCrest) * frontSlope * backLight * waveResolved;
-        float sssDepth = smoothstep(0.25, 2.0, deep);
-        vec3 sssTint = mix(fogBase, vec3(0.12, 0.64, 0.88), 0.35);
-        vec3 sssDirect = mix(vec3(rgbToLuma(directIrradianceLit)), directIrradianceLit, 0.35);
-        vec3 sssAdd = sssTint * sssDirect * (sunEnter * sssPhase * sssGrazing * sssWave
-                    * sssDepth * 0.014 * WATER_SSS_STRENGTH * clamp(lm.y, 0.0, 1.0));
+        // 逆光穿过浪脊，保留侧向散射；日出时按入水能量收束（滑块为 0 时直接跳过）。
+        vec3 sssAdd = vec3(0.0);
+        if (WATER_SSS_STRENGTH > 0.0) {
+            float sunCos = clamp(lightDirWorld.y, 0.0, 1.0);
+            float sunOmc = 1.0 - sunCos;
+            float sunOmc2 = sunOmc * sunOmc;
+            float sunEnter = sunCos * (1.0 - (WATER_F0 + (1.0 - WATER_F0) * (sunOmc2 * sunOmc2 * sunOmc)));
+            vec3 normalSlope = bodyNormal - faceNormalW * dot(bodyNormal, faceNormalW);
+            vec3 sssLight = normalize(vec3(lightDirWorld.x, lightDirWorld.y * WATER_SSS_SUN_Y_SCALE, lightDirWorld.z));
+            vec3 sssDir = normalize(sssLight - normalSlope * WATER_SSS_DISTORT);
+            float sssCos = clamp(dot(viewDirW, sssDir), -1.0, 1.0);
+            float sssPhase = mix(0.72, waterUwPhaseHG(sssCos, WATER_SSS_PHASE_G), 0.58);
+            float sssGrazing = 1.0 - smoothstep(0.24, 0.85, abs(viewDirW.y));
+            // 浪高只限定透光区域，局部坡面须同时朝向视点、背向光源。
+            vec3 shoulder = mix(normalSlope, normalW - faceNormalW * dot(normalW, faceNormalW), 0.35);
+            float frontSlope = smoothstep(0.0, 0.13, dot(shoulder, -viewDirW));
+            float backLight = smoothstep(0.0, 0.09, -dot(shoulder, lightDirWorld));
+            float sssWave = smoothstep(0.22, 0.72, waveCrest) * frontSlope * backLight * waveResolved;
+            float sssDepth = smoothstep(0.25, 2.0, deep);
+            vec3 sssTint = mix(fogBase, vec3(0.12, 0.64, 0.88), 0.35);
+            vec3 sssDirect = mix(vec3(rgbToLuma(directIrradianceLit)), directIrradianceLit, 0.35);
+            sssAdd = sssTint * sssDirect * (sunEnter * sssPhase * sssGrazing * sssWave
+                   * sssDepth * (WATER_SSS_BASE_SCALE * WATER_SSS_STRENGTH) * clamp(lm.y, 0.0, 1.0));
+        }
 
         // 此时消费已就绪的 bgSampleRaw，完成吸收、散射与 SSS 合成
         color = mix(bgSampleRaw * (bgDecode * transmit), fogLit, mistFactor) + sssAdd;
@@ -258,7 +285,7 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     color = bgSampleRaw * bgDecode;
 #endif
 
-    // 反射与 Fresnel 法线分离：反射射线执行背坡自遮挡压限防穿地，Fresnel 部分跟随压限以减轻掠角白带以拉开波前/波背明暗对比。
+    // 反射与 Fresnel 法线分离：反射射线执行背坡自遮挡压限防穿地，Fresnel 部分跟随压限以减轻掠角白带，同时保留波前/波背明暗对比。
     vec3 reflNormalW = normalW;
     vec3 fresnelNormalW = normalW;
     if (underwater) {
@@ -307,18 +334,25 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     float hitDepth;
     vec3 hitViewPos;
     bool ssrHit = false;
-    // 极低反射率（垂直俯视或水下 Snell 窗中心）跳过 SSR 直接走回退，过渡带平滑淡入免硬边。
-    if (fresnel > WATER_SSR_MIN_FRESNEL) {
+    // 远水边界雾区域即将被 composite_fog 雾化为天空色，平滑淡出并跳过 SSR；极低反射率同步直走回退。
+    float ssrFarFade = 1.0;
+#ifdef BOUNDARY_FOG
+    if (!underwater) {
+        float bDist = boundaryFogDistance();
+        ssrFarFade = 1.0 - smoothstep(bDist * WATER_SSR_FAR_FADE_START, bDist * WATER_SSR_FAR_FADE_END, distWorld);
+    }
+#endif
+    if (fresnel > WATER_SSR_MIN_FRESNEL && ssrFarFade > 0.0) {
         ssrHit = waterSSR(viewPos, reflDirV, distWorld, faceNormalView, jitterUv,
                           hitUv, ssrConfidence, hitDepth, hitViewPos);
         if (ssrHit) {
-            ssrConfidence *= smoothstep(WATER_SSR_MIN_FRESNEL, WATER_SSR_FRESNEL_FADE, fresnel);
+            ssrConfidence *= smoothstep(WATER_SSR_MIN_FRESNEL, WATER_SSR_FRESNEL_FADE, fresnel) * ssrFarFade;
             if (ssrConfidence <= 0.0) ssrHit = false;
         }
     }
     if (ssrHit) {
         reflColor = textureLod(gaux1, hitUv, 0.0).rgb * bgDecode;
-        waterReflectionHitFog(reflColor, viewPos, distWorld, worldPos.y, hitViewPos, lm,
+        waterReflectionHitFog(reflColor, viewPos, distWorld, surfaceWorldY, hitViewPos, lm,
                               sunDirWorld, moonDirWorld, lightDirWorld, horizon, lutValid,
                               directIrradianceLit, skyAmbient);
     }

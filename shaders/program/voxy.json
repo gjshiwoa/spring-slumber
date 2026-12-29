@@ -2,7 +2,19 @@
     "version": 1,
     "taaOffset": "
 {
-#include "/program/voxy_taa.glsl"
+#include "/lib/common/globals/constants.glsl"
+#ifdef SR_UPSCALE
+vec2 jitter = voxyTaaJitter;
+#elif defined(TAAU)
+vec2 jitter = TAA_JITTER_SAMPLES[frameCounter & 15] * TAA_JITTER_SCALE;
+#else
+vec2 jitter = TAA_JITTER_SAMPLES[frameCounter & 7] * TAA_JITTER_SCALE;
+#endif
+#if defined(EFFECTIVE_RENDER_SCALE)
+return 2.0 * jitter / max(floor(vec2(viewWidth, viewHeight) * EFFECTIVE_RENDER_SCALE), vec2(1.0));
+#else
+return 2.0 * jitter / vec2(viewWidth, viewHeight);
+#endif
 }
 ",
     "excludeLodsFromVanillaDepth": true,

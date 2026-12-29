@@ -35,9 +35,12 @@ vec2 bloomTileRectMax() {
     return rectMax;
 }
 
-// colortex7 跨帧保值区域右上角（云天空盒、sky-view LUT 与可选 aerial LUT）。
+// colortex7 跨帧保值区域右上角（无大气维度仅含曝光与顺序标记；主世界含云天空盒、sky-view LUT 与可选 aerial LUT）。
 vec2 bloomMiscRectMax() {
     vec2 miscSize = vec2(textureSize(colortex7, 0));
+#ifdef DIM_NO_ATMOSPHERE
+    return vec2(float(SKYVIEW_LUT_ORIGIN_X), 1.0) / miscSize;
+#else
     vec2 skyboxMax = vec2(float(SKYBOX_LUT_SIZE)) / miscSize;
     vec2 skyViewMax = vec2(
         float(SKYVIEW_LUT_ORIGIN_X + SKYVIEW_LUT_W),
@@ -49,6 +52,7 @@ vec2 bloomMiscRectMax() {
                                 float(AERIAL_LUT_H * AERIAL_LUT_SLICES)) / miscSize);
 #endif
     return rectMax;
+#endif
 }
 
 #ifdef CLOUDS_2D
@@ -77,26 +81,30 @@ vec3 bloomDownsampleTile(int k, vec2 tileLocal) {
     return downsample13Tap(colortex1, srcCenter, BLOOM_BLUR_STEP * bufTexel, clampRect);
 }
 
-// 计算第 k 级 tile 的上采样合并：本级加权内容 + 上一级 9-tap tent 放大。
+// 计算第 k 级 tile 的上采样合并：本级内容与上一级 9-tap tent 放大逐级 mix，维持各级能量归一化。
 vec3 bloomUpsampleTile(int k, vec2 tileLocal, ivec2 pixel) {
     vec4 srcRect = bloomTileRect(k + 1);
     vec2 bufTexel = 1.0 / vec2(textureSize(colortex1, 0));
     vec2 srcCenter = srcRect.xy + tileLocal * srcRect.zw;
     vec4 clampRect = vec4(srcRect.xy + bufTexel * 0.5, srcRect.xy + srcRect.zw - bufTexel * 0.5);
     vec3 coarse = tentFilter9(colortex1, srcCenter, BLOOM_UPSAMPLE_RADIUS * bufTexel, clampRect);
-    if (k == BLOOM_TILE_COUNT - 2) coarse *= BLOOM_WEIGHTS[BLOOM_TILE_COUNT - 1];
     vec3 fine = texelFetch(colortex1, pixel, 0).rgb;
-    return fine * BLOOM_WEIGHTS[k] + coarse;
+    return mix(fine, coarse, BLOOM_UPSAMPLE_MIX[k]);
 }
 
-// 合并入口：tile0 已在 composite14 经 9-tap tent 放大平滑，全分辨率单次硬件双线性采样并除以权重和归一。
-vec3 getBloom(vec2 screenUv) {
+// 预计算 tile0 归一化采样参数（供 final 顶点阶段调用，免片元逐像素 textureSize 与除法）。
+void bloomTile0UvParams(out vec2 rectMax, out vec4 clampRect) {
     vec2 bufSize = vec2(textureSize(colortex1, 0));
     vec2 invBufSize = 1.0 / bufSize;
     vec2 size0 = max(floor(bufSize * 0.25), vec2(1.0));
     vec2 halfTexel = 0.5 * invBufSize;
-    vec2 rectMax = size0 * invBufSize;
-    vec2 uv = clamp(screenUv * rectMax, halfTexel, rectMax - halfTexel);
-    return textureLod(colortex1, uv, 0.0).rgb * (1.0 / BLOOM_WEIGHT_SUM);
+    rectMax = size0 * invBufSize;
+    clampRect = vec4(halfTexel, rectMax - halfTexel);
+}
+
+// 合并入口：消费顶点预计算的 bloomUv / clampRect / bloomScale，全分辨率单次硬件双线性采样。
+vec3 sampleBloomScaled(vec2 bloomUv, vec4 clampRect, float bloomScale) {
+    vec2 uv = clamp(bloomUv, clampRect.xy, clampRect.zw);
+    return textureLod(colortex1, uv, 0.0).rgb * bloomScale;
 }
 #endif

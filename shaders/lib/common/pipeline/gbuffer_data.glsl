@@ -10,22 +10,22 @@ vec2 remapLightmap(vec2 lm) {
 
 // 由打包后的材质标记解析次表面散射强度（半 8bit 容差防量化抖动）
 float materialSSSStrength(float marker) {
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     if (abs(marker - MATERIAL_LOD_VEGETATION) < 0.5 / 255.0) return VEGETATION_SSS_STRENGTH;
 #endif
     return abs(marker - MATERIAL_VEGETATION) < 0.5 / 255.0 ? VEGETATION_SSS_STRENGTH : 0.0;
 }
 
-#ifdef VOXY
+#ifdef LOD_ACTIVE
 bool isLodMaterialMarker(float marker) {
     return abs(marker - MATERIAL_LOD) < 0.5 / 255.0
         || abs(marker - MATERIAL_LOD_VEGETATION) < 0.5 / 255.0;
 }
 #endif
 
-// 颜色覆盖层保留 LOD 标记以选择 Voxy 坐标系，原版路径置空避免继承植被 SSS
+// 颜色覆盖层保留 LOD 标记以维持远景坐标系与判定，原版路径置空避免继承植被 SSS
 float compositedMaterialMarker(float previousMarker) {
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     return isLodMaterialMarker(previousMarker) ? previousMarker : MATERIAL_NONE;
 #else
     return MATERIAL_NONE;

@@ -41,15 +41,15 @@ vec3 viewToRelativeWorld(vec3 viewPos) {
 
 // 相对世界位置 -> 上一帧无抖动屏幕 UV（随相机几何传 cameraDelta = 0）
 vec2 relativeWorldToPreviousScreen(vec3 relativeWorldPos, vec3 cameraDelta) {
-    vec4 prevClip = gbufferPreviousProjection * gbufferPreviousModelView
-                  * vec4(relativeWorldPos + cameraDelta, 1.0);
+    vec4 prevClip = gbufferPreviousProjection * (gbufferPreviousModelView
+                  * vec4(relativeWorldPos + cameraDelta, 1.0));
     return prevClip.xy / prevClip.w * 0.5 + 0.5;
 }
 
 // 观察空间无穷远方向 -> 上一帧无抖动屏幕 UV（仅受相机旋转影响）
 vec2 viewDirectionToPreviousScreen(vec3 dirView) {
-    vec4 prevClip = gbufferPreviousProjection * gbufferPreviousModelView
-                  * vec4(viewToWorldDirection(dirView), 0.0);
+    vec4 prevClip = gbufferPreviousProjection * (gbufferPreviousModelView
+                  * vec4(viewToWorldDirection(dirView), 0.0));
     return prevClip.xy / prevClip.w * 0.5 + 0.5;
 }
 
@@ -59,13 +59,13 @@ vec2 viewDirectionToPreviousScreen(vec3 dirView) {
 vec2 srSceneMotionVector(vec2 uv, float depth) {
     vec4 prevClip;
     if (depth >= 1.0) {
-        prevClip = gbufferPreviousProjection * gbufferPreviousModelView
-                 * vec4(viewToWorldDirection(screenToViewCanonical(uv, 1.0)), 0.0);
+        prevClip = gbufferPreviousProjection * (gbufferPreviousModelView
+                 * vec4(viewToWorldDirection(screenToViewCanonical(uv, 1.0)), 0.0));
     } else {
         vec3 cameraDelta = depth < TAA_HAND_DEPTH ? vec3(0.0)
                          : cameraPosition - previousCameraPosition;
-        prevClip = gbufferPreviousProjection * gbufferPreviousModelView * vec4(
-            viewToRelativeWorld(screenToViewCanonical(uv, depth)) + cameraDelta, 1.0);
+        prevClip = gbufferPreviousProjection * (gbufferPreviousModelView * vec4(
+            viewToRelativeWorld(screenToViewCanonical(uv, depth)) + cameraDelta, 1.0));
     }
     return prevClip.w > 1e-5 ? prevClip.xy / prevClip.w * 0.5 + 0.5 - uv : vec2(0.0);
 }
@@ -90,9 +90,9 @@ vec2 shadowDistort(vec2 ndcXY) {
     return ndcXY / shadowDistortFactor(ndcXY);
 }
 
-// 相对世界位置 -> 阴影贴图 UVZ，并输出局部扭曲因子
+// 相对世界位置 -> 阴影贴图 UVZ，并输出局部扭曲因子（括号避免保守驱动执行逐像素 mat4*mat4）
 vec3 relativeWorldToShadowScreen(vec3 relativeWorldPos, out float distortFactor) {
-    vec4 clipPos = shadowProjection * shadowModelView * vec4(relativeWorldPos, 1.0);
+    vec4 clipPos = shadowProjection * (shadowModelView * vec4(relativeWorldPos, 1.0));
     vec3 ndcPos = clipPos.xyz;
     distortFactor = shadowDistortFactor(ndcPos.xy);
     return vec3(shadowDistort(ndcPos.xy), ndcPos.z * SHADOW_DEPTH_SCALE) * 0.5 + 0.5;

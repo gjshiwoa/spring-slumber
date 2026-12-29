@@ -9,7 +9,8 @@
 #include "/lib/common/pipeline/gbuffer_data.glsl"
 #include "/lib/common/utils/space.glsl"
 #include "/lib/common/utils/noise.glsl"
-#include "/lib/compat/voxy/scene.glsl"
+#define DH_STAGE_DEFERRED
+#include "/lib/compat/lod/scene.glsl"
 #include "/lib/common/utils/filters.glsl"
 #include "/lib/post/bloom.glsl"
 #include "/lib/post/exposure.glsl"
@@ -55,11 +56,11 @@ void main() {
     if (rainStrength <= 0.01 || rainStrength < WET_SSR_MIN_WETNESS) return;
     float depth = texelFetch(depthtex1, pixel, 0).r;
     if (depth < TAA_HAND_DEPTH) return;
-#ifdef VOXY
+#ifdef LOD_ACTIVE
     vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
     vec3 viewPos = screenToViewCanonical(uv, depth);
     bool lodSurface;
-    if (!voxyScenePosition(gl_FragCoord.xy, vJitter, depth, false, viewPos, lodSurface)) return;
+    if (!lodScenePosition(gl_FragCoord.xy, vJitter, depth, false, viewPos, lodSurface)) return;
     float frontDepth = texelFetch(depthtex0, pixel, 0).r;
     if (frontDepth < 1.0 && frontDepth < depth - 1e-6 &&
         screenToViewCanonical(uv, frontDepth).z > viewPos.z) return;
@@ -72,15 +73,18 @@ void main() {
     float wetSkyGate = terrainWetnessSkyGate(gNormalLm.a);
     // 先以露天与朝上门控早退，减少法线解包与噪声采样
     if (wetSkyGate * rainStrength < WET_SSR_MIN_WETNESS) return;
-    vec3 normalWorld = mat3(gbufferModelViewInverse) * decodeOctahedral(gNormalLm.rg);
-#ifdef VOXY
-    if (lodSurface) normalWorld = mat3(vxModelViewInv) * decodeOctahedral(gNormalLm.rg);
+    vec3 normalDecoded = decodeOctahedral(gNormalLm.rg);
+#ifdef LOD_ACTIVE
+    vec3 normalWorld = lodSurface ? lodNormalToWorld(normalDecoded)
+                                  : (mat3(gbufferModelViewInverse) * normalDecoded);
+#else
+    vec3 normalWorld = mat3(gbufferModelViewInverse) * normalDecoded;
 #endif
     float wetGate = wetSkyGate * terrainWetnessUpGate(normalWorld.y);
     if (wetGate * rainStrength < WET_SSR_MIN_WETNESS) return;
 
-    // Voxy 档已在前景遮挡比较前完成位置重建
-#ifndef VOXY
+    // LOD 档已在前景遮挡比较前完成位置重建
+#ifndef LOD_ACTIVE
     vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
     vec3 viewPos = screenToViewCanonical(uv, depth);
 #endif

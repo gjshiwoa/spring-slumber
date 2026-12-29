@@ -366,13 +366,17 @@ float skyAirglowScale(float sunY) {
     return nightFade * (1.0 - SKY_AIRGLOW_RAIN_FADE * rainStrength);
 }
 
-// 按仰角与太阳高度求夜空大气气辉（防止无月黑夜天空、雾效与倒影坠入纯黑）
-vec3 skyAirglow(float elevY, float sunY) {
-    float scale = skyAirglowScale(sunY);
+// 按仰角与已求强度因子求夜空大气气辉（供 skyAirglow 与 getSkyAndHorizonWorld 共用）
+vec3 skyAirglowFromScale(float elevY, float scale) {
     if (scale <= 0.0)
         return vec3(0.0);
     float elev = clamp(elevY, 0.0, 1.0);
     return mix(SKY_AIRGLOW_HORIZON, SKY_AIRGLOW_ZENITH, sqrt(elev)) * scale;
+}
+
+// 按仰角与太阳高度求夜空大气气辉（防止无月黑夜天空、雾效与倒影坠入纯黑）
+vec3 skyAirglow(float elevY, float sunY) {
+    return skyAirglowFromScale(elevY, skyAirglowScale(sunY));
 }
 
 // 晴晨低仰角地表直射透射率校色：保留暖日光感，避免把日盘红偏直接带到地表

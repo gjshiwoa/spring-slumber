@@ -10,37 +10,22 @@
 float boundaryFogZenithFactor(float viewY) {
     return 1.0 - smoothstep(0.0, BOUNDARY_FOG_ZENITH, viewY);
 }
-
-// 边界雾目标天色：复用 sky.glsl 统一实现（含 fogElevation、dawnFan 绕行与夜空气辉）
-vec3 boundaryFogColor(vec3 dirWorld, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
-    return getBoundaryFogColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
-}
-
-// 天空与远景云的前置边界雾（在叠加日月盘与解析日晕前调用），返回雾权重供云遮挡与星盘联动
-float applySkyBoundaryFog(inout vec3 color, vec3 dirWorld,
-                          vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
-    if (isEyeInWater != 0) return 0.0;
-    float zenithFactor = skyBoundaryWeight(dirWorld.y, BOUNDARY_FOG_ZENITH);
-    float fogFactor = zenithFactor * zenithFactor;
-    if (fogFactor <= 0.0) return 0.0;
-
-    color = mix(color, boundaryFogColor(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid), fogFactor);
-    return fogFactor;
-}
 #endif
 
-// 几何像素边界雾总入口；天空像素（已前置处理）与水下/熔岩中直接跳过
-void applyBoundaryFog(inout vec3 color, vec3 viewPos, bool skyPixel,
-                      vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
-    if (skyPixel || isEyeInWater != 0) return;
+// 按已归一化世界方向与距离施加边界雾（与空气透视共用 distWorld / dirWorld）
+void applyBoundaryFogDist(inout vec3 color, vec3 dirWorld, float distWorld,
+                          vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+    if (isEyeInWater != 0) return;
 
     float boundaryDistance = max(far, 1.0);
 #ifdef VOXY
     boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
+#elif defined(DISTANT_HORIZONS)
+    boundaryDistance = max(boundaryDistance, float(dhRenderDistance));
 #endif
     float distanceFactor = smoothstep(boundaryDistance * BOUNDARY_FOG_START,
                                       boundaryDistance * BOUNDARY_FOG_END,
-                                      length(viewPos));
+                                      distWorld);
     if (distanceFactor <= 0.0) return;
 
 #ifdef FOG_UNIFIED_COLOR
@@ -48,14 +33,22 @@ void applyBoundaryFog(inout vec3 color, vec3 viewPos, bool skyPixel,
     float fogFactor = distanceFactor * distanceFactor;
     color = mix(color, NETHER_FOG_COLOR, fogFactor);
 #else
-    vec3 dirWorld = normalize(viewToWorldDirection(viewPos));
     float zenithFactor = boundaryFogZenithFactor(dirWorld.y);
     float fogFactor = distanceFactor * zenithFactor;
     fogFactor *= fogFactor;
     if (fogFactor <= 0.0) return;
 
-    color = mix(color, boundaryFogColor(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid), fogFactor);
+    color = mix(color, getBoundaryFogColorWorld(dirWorld, sunDirWorld, moonDirWorld, horizon, lutValid), fogFactor);
 #endif
+}
+
+// 几何像素边界雾总入口；天空像素（已前置处理）与水下/熔岩中直接跳过
+void applyBoundaryFog(inout vec3 color, vec3 viewPos, bool skyPixel,
+                      vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+    if (skyPixel || isEyeInWater != 0) return;
+    float distWorld = length(viewPos);
+    vec3 dirWorld = distWorld > 1e-4 ? (viewToWorldDirection(viewPos) / distWorld) : vec3(0.0, 1.0, 0.0);
+    applyBoundaryFogDist(color, dirWorld, distWorld, sunDirWorld, moonDirWorld, horizon, lutValid);
 }
 
 #endif
