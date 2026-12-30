@@ -2,7 +2,7 @@
 // 输出线性主颜色 colortex6 与曝光归一化背景快照 colortex4（供水面折射/SSR）；
 // colortex7 顺序标记已前移至 deferred pass，免除本 pass 全屏读写 colortex7。
 // 天空与地形同 pass 执行以便全 SM 并行排布、避免小占比天空独立 pass 引发尾波空转与额外 colortex6 写带宽；
-// SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV）。
+// SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV），启用远景 LOD 时一并导出 colortex20 合并深度。
 
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
 #define FULLSCREEN_SURFACE_LIGHT
@@ -57,8 +57,10 @@ flat in float vSkyLutValid;
 // ================================ FRAGMENT ================================
 #ifdef STAGE_FRAGMENT
 
-// 引擎输出指令须直接检查 SR 注入宏，避免旧版 OptiFine 误扫失活分支中的派生宏
-#if defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
+// 引擎输出指令须直接检查外部注入宏，避免旧版 OptiFine 误扫失活分支中的派生宏
+#if (defined(VOXY) || defined(DISTANT_HORIZONS)) && defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
+/* RENDERTARGETS: 4,6,20,31 */
+#elif defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
 /* RENDERTARGETS: 4,6,31 */
 #else
 /* DRAWBUFFERS:46 */
@@ -66,35 +68,45 @@ flat in float vSkyLutValid;
 
 layout(location = 0) out vec4 outBgSnapshot; // colortex4：曝光归一化背景快照
 layout(location = 1) out vec4 outColor;      // colortex6：线性场景主颜色
-#ifdef SR_UPSCALE
+#if defined(LOD_ACTIVE) && defined(SR_UPSCALE)
+layout(location = 2) out vec4 outSrDepth;    // colortex20：SR 合并深度（原版投影域）
+layout(location = 3) out vec4 outMotion;     // colortex31：SR 运动矢量
+#elif defined(SR_UPSCALE)
 layout(location = 2) out vec4 outMotion;     // colortex31：SR 运动矢量
 #endif
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(depthtex1, pixel, 0).r;
-#ifdef LOD_ACTIVE
-    // 由 LOD 材质标记区分深度与法线来源（depthtex1 不含远景 LOD）
-    vec4 lodMaterial = texelFetch(colortex4, pixel, 0);
-    vec4 lodAlbedo = unpack2x16To4x8(lodMaterial.rg);
-    bool lodSurface = isLodMaterialMarker(lodAlbedo.a);
-#endif
-
     // 去抖全视场 UV（天空视线与几何位置重建共用）
     vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
 
-#ifdef LOD_ACTIVE
+#ifdef VOXY
+    // Voxy 在原版之后绘制，由 colortex4 材质标记区分深度与法线来源
+    vec4 lodMaterial = texelFetch(colortex4, pixel, 0);
+    vec4 lodAlbedo = unpack2x16To4x8(lodMaterial.rg);
+    bool lodSurface = isLodMaterialMarker(lodAlbedo.a);
     vec3 surfaceViewPos = vec3(0.0);
     bool lodPositionValid = false;
     if (lodSurface) {
         lodPositionValid = lodOpaqueDepthViewPosition(gl_FragCoord.xy, vJitter, surfaceViewPos);
     }
+    bool skyPixel = depth >= 1.0 && !lodSurface;
+#elif defined(DISTANT_HORIZONS)
+    // DH 早于原版绘制：原版 depth < 1.0 时直接覆盖；仅在原版天空槽查 DH 深度，纯天空像素跳过 colortex4 读取
+    float dhDepth = depth >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, pixel, 0).r : 1.0;
+    bool lodSurface = depth >= 1.0 && dhDepth > 0.0 && dhDepth < 1.0;
+    vec3 surfaceViewPos = vec3(0.0);
+    bool lodPositionValid = false;
+    if (lodSurface) {
+        surfaceViewPos = dhViewPositionFromDepth(uv, dhDepth);
+        lodPositionValid = surfaceViewPos.z < 0.0;
+    }
+    bool skyPixel = depth >= 1.0 && !lodPositionValid;
+#else
+    bool skyPixel = depth >= 1.0;
 #endif
     vec3 color;
-    bool skyPixel = depth >= 1.0;
-#ifdef LOD_ACTIVE
-    skyPixel = skyPixel && !lodSurface;
-#endif
     if (skyPixel) {
 #ifdef DIM_NO_ATMOSPHERE
         // 无大气维度使用常量天空色
@@ -157,7 +169,7 @@ void main() {
 #endif // DIM_NO_ATMOSPHERE
     } else {
         // 尽早发射 gbuffer 读取，利用视角位置/视距/时域抖动 ALU 隐藏 colortex4/5 的 LGSB 延迟
-#ifdef LOD_ACTIVE
+#ifdef VOXY
         vec4 gAlbedoSpec = lodMaterial;
 #else
         vec4 gAlbedoSpec = texelFetch(colortex4, pixel, 0);
@@ -173,7 +185,7 @@ void main() {
         float distWorld = length(viewPos);
         float dither = temporalBayer64(gl_FragCoord.xy);
 
-#ifdef LOD_ACTIVE
+#ifdef VOXY
         vec4 gAlbedo = lodAlbedo;
 #else
         vec4 gAlbedo = unpack2x16To4x8(gAlbedoSpec.rg);
@@ -203,6 +215,10 @@ void main() {
         }
     }
 
+#if defined(LOD_ACTIVE) && defined(SR_UPSCALE)
+    // 与光照/运动矢量同源导出 SR 合并深度（原版投影域，不回写 depthtex），免 composite_fog 重复重建与覆写 colortex31
+    outSrDepth = vec4(lodPositionValid ? min(lodWindowDepth(surfaceViewPos), 1.0 - 1.0 / 16777216.0) : depth);
+#endif
 #ifdef SR_UPSCALE
     // 保留实体 MV（b > 0.5），其余像素按不透明深度写相机运动矢量
     vec4 entityMotion = texelFetch(colortex31, pixel, 0);

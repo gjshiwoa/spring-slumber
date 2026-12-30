@@ -11,6 +11,17 @@ float remapSaturate(float x, float e0, float e1, float v0, float v1) {
     return v0 + t * (v1 - v0);
 }
 
+// 含远景 LOD 视距的边界雾最大距离（Voxy 单位为区块须 ×16，DH 单位为格）
+float boundaryFogDistance() {
+    float boundaryDistance = max(far, 1.0);
+#ifdef VOXY
+    boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
+#elif defined(DISTANT_HORIZONS)
+    boundaryDistance = max(boundaryDistance, float(dhRenderDistance));
+#endif
+    return boundaryDistance;
+}
+
 // 屏幕空间 [0, 1] -> 观察空间位置（z = 1 对应远平面视线）
 vec3 screenToView(vec3 screenPos) {
     vec4 viewPos = gbufferProjectionInverse * vec4(screenPos * 2.0 - 1.0, 1.0);

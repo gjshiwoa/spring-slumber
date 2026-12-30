@@ -8,13 +8,10 @@
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/pipeline/varying_io.glsl"
 #include "/lib/common/globals/uniforms.glsl"
-#include "/lib/common/utils/space.glsl"
 #include "/lib/common/utils/packing.glsl"
 #include "/lib/common/utils/noise.glsl"
-#include "/lib/common/pipeline/material_texture.glsl"
-#include "/lib/common/pipeline/material.glsl"
 
-VARYING vec4 vColor;
+VARYING vec3 vColor;
 VARYING vec2 vLmcoord;
 VARYING vec3 vViewNormal;
 flat VARYING float vDiscard;
@@ -30,9 +27,8 @@ layout(location = 1) out vec4 outDetail;   // colortex5
 void main() {
     if (vDiscard > 0.5 || outsideRenderRegion()) discard;
 
-    vec4 color = vec4(vColor.rgb, MATERIAL_LOD);
-    outMaterial = vec4(pack4x8To2x16(color), 0.0, 0.0);
-    outDetail = packGbufferDetail(vViewNormal, vLmcoord);
+    outMaterial = vec4(pack4x8To2x16(vec4(vColor, MATERIAL_LOD)), 0.0, 0.0);
+    outDetail = vec4(encodeOctahedral(vViewNormal), vLmcoord);
 }
 
 #endif
@@ -44,7 +40,7 @@ void main() {
 #ifdef MC_RENDER_STAGE_CLOUDS
     if (renderStage == MC_RENDER_STAGE_CLOUDS) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        vColor = vec4(0.0);
+        vColor = vec3(0.0);
         vLmcoord = vec2(0.0);
         vViewNormal = vec3(0.0, 0.0, 1.0);
         vDiscard = 1.0;
@@ -54,11 +50,9 @@ void main() {
     vec4 viewPos = gl_ModelViewMatrix * gl_Vertex;
     gl_Position = applyTAAJitter(gl_ProjectionMatrix * viewPos);
 
-    vec3 nView = gl_NormalMatrix * gl_Normal;
-    float nLenSq = dot(nView, nView);
-    vViewNormal = nLenSq > 1e-8 ? nView * inversesqrt(nLenSq) : vec3(0.0, 0.0, 1.0);
+    vViewNormal = gl_NormalMatrix * gl_Normal;
 
-    vColor = gl_Color;
+    vColor = gl_Color.rgb;
     vLmcoord = gl_MultiTexCoord2.xy;
     vDiscard = 0.0;
 }

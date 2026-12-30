@@ -62,10 +62,13 @@ void main() {
         vec4 sunDiskTrans = vSunDiskTrans;
         vec3 moonDiskTrans = vMoonDiskTrans;
 #endif
+        // 尽早发射中心背景深度读取，利用后续去抖与坐标变换隐藏 depthtex1 LGSB 延迟
+        float centerBgDepth = texelFetch(depthtex1, ivec2(gl_FragCoord.xy), 0).r;
         vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
                                             vSunDirection, vMoonDirection, vLightDirection, vHorizon,
                                             vWaterFlags.x, vDirectLight, sunDiskTrans, moonDiskTrans,
-                                            vSkyAmbient, vWaterFlags.y, vJitter, vFaceNormalW);
+                                            vSkyAmbient, vWaterFlags.y, vJitter, vFaceNormalW,
+                                            centerBgDepth);
         outColor = vec4(composited, 1.0);
     } else {
         // 玻璃等其余半透明：轻量前向光照，直通 alpha 交硬件混合（一致控制流直接走 TXB）

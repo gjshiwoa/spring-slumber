@@ -17,12 +17,7 @@ void applyBoundaryFogDist(inout vec3 color, vec3 dirWorld, float distWorld,
                           vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
     if (isEyeInWater != 0) return;
 
-    float boundaryDistance = max(far, 1.0);
-#ifdef VOXY
-    boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
-#elif defined(DISTANT_HORIZONS)
-    boundaryDistance = max(boundaryDistance, float(dhRenderDistance));
-#endif
+    float boundaryDistance = boundaryFogDistance();
     float distanceFactor = smoothstep(boundaryDistance * BOUNDARY_FOG_START,
                                       boundaryDistance * BOUNDARY_FOG_END,
                                       distWorld);

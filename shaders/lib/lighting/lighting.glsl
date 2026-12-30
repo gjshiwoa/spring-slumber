@@ -39,7 +39,8 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, float dis
     if (skyGate > DIRECT_SKYLIGHT_GATE_EPS && ndlWrapped > 0.0) {
 #ifndef DIM_NO_SHADOW
         vec3 shadowVis = vec3(1.0);
-        if (distWorld <= shadowDistance) {
+        float effShadowDist = effectiveShadowDistance();
+        if (distWorld <= effShadowDist) {
             vec3 relativeWorldPos = viewToRelativeWorld(viewPos);
             float waterSkyAtten = isEyeInWater == 1 ? 1.0 : underwaterDirectSkyAtten(lm.y);
             shadowVis = sampleShadowVisibility(relativeWorldPos, normalWorld, lightDirWorld,
@@ -47,16 +48,16 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, float dis
         }
 
 #ifdef SHADOW_SCREEN_SPACE
-        // 近景只对向光非 SSS 追踪保薄叶透光，远景接管区含 SSS 并向 0.9D 平滑渐入
-        bool nearRange = distWorld < SHADOW_SS_NEAR_BOUNDARY * shadowDistance;
+        // 近景只对向光非 SSS 追踪保薄叶透光，远景接管区含 SSS 并向 0.9D 平滑渐入（低 far + LOD 时随 effShadowDist 提前交接）
+        bool nearRange = distWorld < SHADOW_SS_NEAR_BOUNDARY * effShadowDist;
         bool traceable = nearRange ? (ndl > 0.0 && sssStrength <= 0.0)
                                    : (ndl > 0.0 || sssStrength > 0.0);
         if (traceable && max(max(shadowVis.x, shadowVis.y), shadowVis.z) > SHADOW_SS_GATE) {
             float ssVis = screenSpaceShadowVisibility(viewPos, normalView, distWorld,
                                                       vLightDirView, vJitter, fract(dither + 0.5));
             float sssFade = sssStrength > 0.0
-                ? remapSaturate(distWorld, SHADOW_SS_NEAR_BOUNDARY * shadowDistance,
-                                SHADOW_SS_HANDOVER * shadowDistance, 0.0, 1.0)
+                ? remapSaturate(distWorld, SHADOW_SS_NEAR_BOUNDARY * effShadowDist,
+                                SHADOW_SS_HANDOVER * effShadowDist, 0.0, 1.0)
                 : 1.0;
             shadowVis = min(shadowVis, vec3(mix(1.0, ssVis, sssFade * SHADOW_SS_STRENGTH)));
         }

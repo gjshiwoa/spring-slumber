@@ -106,17 +106,6 @@ float skyBoundaryWeight(float y, float top) {
     return (1.0 - smoothstep(0.0, top, y)) * (1.0 - clearDawnWeight());
 }
 
-// 边界雾最大距离（含远景 LOD 视距，供水面 SSR 命中雾等消费）
-float boundaryFogDistance() {
-    float boundaryDistance = max(far, 1.0);
-#ifdef VOXY
-    boundaryDistance = max(boundaryDistance, float(vxRenderDistance) * 16.0);
-#elif defined(DISTANT_HORIZONS)
-    boundaryDistance = max(boundaryDistance, float(dhRenderDistance));
-#endif
-    return boundaryDistance;
-}
-
 // 晴晨边界雾的太阳半区方位参数：在 dawnFan 红斑仰角带内沿同仰角平滑外推至红斑外缘采样，
 // 保持天空 LUT 原样不变而避免几何边界雾被太阳附近红斑污染
 float boundaryFogSunAzimuthParam(vec3 dirWorld, vec3 sunDirWorld) {

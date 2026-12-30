@@ -8,15 +8,12 @@
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/pipeline/varying_io.glsl"
 #include "/lib/common/globals/uniforms.glsl"
-#include "/lib/common/utils/space.glsl"
 #include "/lib/common/utils/packing.glsl"
 #include "/lib/common/utils/noise.glsl"
-#include "/lib/common/pipeline/material_texture.glsl"
-#include "/lib/common/pipeline/material.glsl"
 
-VARYING vec4 vColor;
+VARYING vec3 vColor;
 VARYING vec2 vLmcoord;
-VARYING vec3 vViewNormal;
+flat VARYING vec2 vNormalOct;
 flat VARYING float vMaterialID;
 
 // ================================ FRAGMENT ================================
@@ -30,18 +27,17 @@ layout(location = 1) out vec4 outDetail;   // colortex5
 void main() {
     if (outsideRenderRegion()) discard;
 
-    vec4 color = vColor;
+    vec3 rgb = vColor;
 #ifdef DISTANT_HORIZONS_TEXTURES
     if (dh_hasTexture()) {
         vec4 tile = dh_sampleTexture();
-        vec3 texturedColor = clamp(color.rgb * (tile.rgb * 2.0), 0.0, 1.0);
-        color.rgb = mix(color.rgb, texturedColor, tile.a);
+        vec3 texturedColor = clamp(rgb * (tile.rgb * 2.0), 0.0, 1.0);
+        rgb = mix(rgb, texturedColor, tile.a);
     }
 #endif
-    color.a = vMaterialID;
 
-    outMaterial = vec4(pack4x8To2x16(color), 0.0, 0.0);
-    outDetail = packGbufferDetail(vViewNormal, vLmcoord);
+    outMaterial = vec4(pack4x8To2x16(vec4(rgb, vMaterialID)), 0.0, 0.0);
+    outDetail = vec4(vNormalOct, vLmcoord);
 }
 
 #endif
@@ -53,11 +49,10 @@ void main() {
     vec4 viewPos = gl_ModelViewMatrix * gl_Vertex;
     gl_Position = applyTAAJitter(gl_ProjectionMatrix * viewPos);
 
-    vec3 nView = gl_NormalMatrix * gl_Normal;
-    float nLenSq = dot(nView, nView);
-    vViewNormal = nLenSq > 1e-8 ? nView * inversesqrt(nLenSq) : vec3(0.0, 0.0, 1.0);
+    // DH 体素面为平面法线，顶点阶段直接完成八面体编码并 flat 传递，省片元编码与 1 路 varying
+    vNormalOct = encodeOctahedral(gl_NormalMatrix * gl_Normal);
 
-    vColor = gl_Color;
+    vColor = gl_Color.rgb;
     vLmcoord = gl_MultiTexCoord2.xy;
 #ifdef DH_BLOCK_LEAVES
     vMaterialID = dhMaterialId == DH_BLOCK_LEAVES ? MATERIAL_LOD_VEGETATION : MATERIAL_LOD;

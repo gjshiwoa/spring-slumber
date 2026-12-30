@@ -17,7 +17,7 @@ uniform sampler3D colortex3; // deferred 阶段只读绑定为 3D 水焦散纹�
 uniform sampler2D colortex3; // TAA 历史缓冲（rgb=上帧Reinhard压缩域, a=上帧线性深度）
 #endif
 #ifdef OPENDRT_LUT
-uniform sampler3D colortex4; // final 阶段只读绑定为 64^3 RGB8 OpenDRT 3D LUT
+uniform sampler3D colortex4; // final 阶段只读绑定为 32^3 x 8 Z 轴堆叠 RGB8 OpenDRT 3D LUT
 #else
 uniform sampler2D colortex4; // gbuffer（打包 albedo + specular）；deferred_init 后覆写为曝光归一化背景快照
 #endif
@@ -99,10 +99,7 @@ uniform int vxRenderDistance;
 uniform sampler2D dhDepthTex0;
 uniform sampler2D dhDepthTex1;
 uniform mat4 dhProjection;
-uniform mat4 dhProjectionInverse;
-uniform mat4 dhPreviousProjection;
 uniform float dhNearPlane;
-uniform float dhFarPlane;
 uniform int dhRenderDistance; // 单位：格（blocks）
 uniform int renderStage;
 #endif

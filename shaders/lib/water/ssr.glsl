@@ -6,33 +6,51 @@
 
 #ifdef STAGE_FRAGMENT
 
-// 按 buffer 像素坐标读取不透明深度；LOD 档返回沿屏幕线段线性的负倒数视深。
-float waterSsrDepth(vec2 px, vec2 jitterUv, ivec2 maxPixel, float projC, float projD) {
+#ifdef VOXY
+// 由已读取的原版/Voxy 深度直接换算负倒数视深（1/viewZ < 0），免循环内 textureSize 与 3×mat4 乘法。
+float waterSsrDepthFromVoxySamples(float d, float vxD, ivec2 vxPx,
+                                   float projC, float invNegProjD, VoxyDepthZParams vxParams) {
+    if (d < TAA_HAND_DEPTH) return 1.0;
+    float bestInvZ = d < 1.0 ? ((d * 2.0 - 1.0 + projC) * invNegProjD) : 1.0;
+    float lodInvZ;
+    if (voxyDepthSampleToInvViewZ(vxD, vxPx, vxParams, lodInvZ)) {
+        bestInvZ = bestInvZ < 0.0 ? min(bestInvZ, lodInvZ) : lodInvZ;
+    }
+    return bestInvZ;
+}
+#elif defined(DISTANT_HORIZONS)
+// 由已读取的原版/DH 深度闭式换算负倒数视深（1/viewZ < 0），免循环内除法、textureSize 与 mat4*vec4。
+float waterSsrDepthFromDhSamples(float d, float dhD,
+                                 float projC, float invNegProjD,
+                                 float dhProjC, float invNegDhProjD) {
+    if (d < TAA_HAND_DEPTH) return 1.0;
+    if (d < 1.0) return (d * 2.0 - 1.0 + projC) * invNegProjD;
+    if (dhD > 0.0 && dhD < 1.0) {
+        float invZ = (dhD * 2.0 - 1.0 + dhProjC) * invNegDhProjD;
+        return invZ < 0.0 ? invZ : 1.0;
+    }
+    return 1.0;
+}
+#endif
+
+// 按 buffer 像素坐标读取不透明深度；LOD 档返回沿屏幕线段线性的负倒数视深（1/viewZ < 0）。
+float waterSsrDepth(vec2 px, ivec2 maxPixel,
+                    float projC, float invNegProjD
+#ifdef VOXY
+                    , VoxyDepthZParams vxParams
+#elif defined(DISTANT_HORIZONS)
+                    , float dhProjC, float invNegDhProjD
+#endif
+                    ) {
     ivec2 pixel = clamp(ivec2(px), ivec2(0), maxPixel);
     float d = texelFetch(depthtex1, pixel, 0).r;
-#ifdef LOD_ACTIVE
-    // 排除手部遮挡，仅在原版深度有效时做闭式 Z 重建，跳过天空像素无用计算。
-    if (d < TAA_HAND_DEPTH) return 1.0;
-    bool hasBest = d < 1.0;
-    float bestZ = hasBest ? (-projD / (d * 2.0 - 1.0 + projC)) : 0.0;
 #ifdef VOXY
-    vec3 lodPos;
-    if (lodOpaqueDepthViewPosition(vec2(pixel) + 0.5, jitterUv, lodPos)
-        && (!hasBest || lodPos.z > bestZ)) {
-        bestZ = lodPos.z;
-        hasBest = true;
-    }
+    ivec2 vxPx = min(pixel, vxParams.maxPixel);
+    float vxD = d >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vxPx, 0).r : 1.0;
+    return waterSsrDepthFromVoxySamples(d, vxD, vxPx, projC, invNegProjD, vxParams);
 #elif defined(DISTANT_HORIZONS)
-    // DH 原版不透明优先，仅在无原版深度时采样 DH 深度，免除多数原版像素的反投影开销。
-    if (!hasBest) {
-        vec3 lodPos;
-        if (lodOpaqueDepthViewPosition(vec2(pixel) + 0.5, jitterUv, lodPos)) {
-            bestZ = lodPos.z;
-            hasBest = true;
-        }
-    }
-#endif
-    return hasBest ? (1.0 / bestZ) : 1.0;
+    float dhD = d >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, pixel, 0).r : 1.0;
+    return waterSsrDepthFromDhSamples(d, dhD, projC, invNegProjD, dhProjC, invNegDhProjD);
 #else
     return d;
 #endif
@@ -57,17 +75,14 @@ bool waterSsrDepthHit(float d, float rayZ) {
 }
 
 vec3 waterSsrViewPosition(vec2 bufferUv, float d, vec2 jitterUv) {
+    vec2 fullUv = applyInverseJitter(bufferUv, jitterUv);
 #ifdef LOD_ACTIVE
-    // 直接按命中 buffer UV 选纹素，避免去抖再补抖的舍入跨越像素边界。
-    vec2 bufferPx = bufferUv * vec2(viewWidth, viewHeight);
-    ivec2 pixel = clamp(ivec2(bufferPx), ivec2(0), ivec2(viewWidth, viewHeight) - 1);
-    float nativeDepth = texelFetch(depthtex1, pixel, 0).r;
-    vec2 fullUv = applyInverseJitter((vec2(pixel) + 0.5) / vec2(viewWidth, viewHeight), jitterUv);
-    vec3 viewPos = screenToViewCanonical(fullUv, nativeDepth);
-    lodOpaqueBackgroundPosition(vec2(pixel) + 0.5, jitterUv, nativeDepth, viewPos);
-    return viewPos;
+    // LOD 档 d 即精修终点负倒数视深（1/viewZ < 0），按当前原版透视闭式重建命中坐标，免二次深度采样与矩阵乘法。
+    float viewZ = 1.0 / d;
+    vec2 ndc = fullUv * 2.0 - 1.0;
+    return vec3(ndc / vec2(gbufferProjection[0].x, gbufferProjection[1].y) * (-viewZ), viewZ);
 #else
-    return screenToViewCanonical(applyInverseJitter(bufferUv, jitterUv), d);
+    return screenToViewCanonical(fullUv, d);
 #endif
 }
 
@@ -121,19 +136,33 @@ bool waterSsrExitsFarPlane(vec4 cs, vec4 cd, float tEnter, float tExit) {
 
 // 屏幕域二分精修：在 (lo, hi] 内夹逼面后侧交点，并返回最终 hi 处的场景深度。
 float waterSsrRefine(vec3 sa, vec3 seg, float lo, float hi, float hiDepth,
-                     vec2 jitterUv, ivec2 maxPixel, float projC, float projD, out float refinedDepth) {
+                     ivec2 maxPixel, float projC, float invNegProjD,
+#ifdef VOXY
+                     VoxyDepthZParams vxParams,
+#elif defined(DISTANT_HORIZONS)
+                     float dhProjC, float invNegDhProjD,
+#endif
+                     out float refinedDepth) {
     refinedDepth = hiDepth;
-#ifdef LOD_ACTIVE
-    // 远景最多 12 次迭代，区间小于 0.125 buffer 像素时早退。
     float intervalLengthSq = dot(seg.xy, seg.xy);
-    for (int j = 0; j < 12; j++) {
-        if (intervalLengthSq * (hi - lo) * (hi - lo) <= 0.015625) break;
+#ifdef LOD_ACTIVE
+    // 远景最多 5 次二分，区间小于 0.25 buffer 像素时早退（与 texelFetch 整数栅格精度匹配，减半串行 LGSB）。
+    for (int j = 0; j < 5; j++) {
+        if (intervalLengthSq * (hi - lo) * (hi - lo) <= 0.0625) break;
 #else
+    // 原版最多 4 次二分，区间小于 0.25 buffer 像素时早退（texelFetch 整数栅格下已达亚像素精度，省串行 LGSB）。
     for (int j = 0; j < 4; j++) {
+        if (intervalLengthSq * (hi - lo) * (hi - lo) <= 0.0625) break;
 #endif
         float mid = (lo + hi) * 0.5;
         vec3 spm = sa + seg * mid;
-        float zm = waterSsrDepth(spm.xy, jitterUv, maxPixel, projC, projD);
+        float zm = waterSsrDepth(spm.xy, maxPixel, projC, invNegProjD
+#ifdef VOXY
+                                 , vxParams
+#elif defined(DISTANT_HORIZONS)
+                                 , dhProjC, invNegDhProjD
+#endif
+                                 );
         if (waterSsrDepthHit(zm, spm.z)) {
             hi = mid;
             refinedDepth = zm;
@@ -161,7 +190,7 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
     vec4 cd = gbufferProjection * vec4(dir, 0.0);
     float tEnter = 0.0;
 #ifdef LOD_ACTIVE
-    float tExit = max(lodBoundaryDistance(), far) * 2.0;
+    float tExit = max(boundaryFogDistance(), far) * 2.0;
     if (!waterSsrClipHalfSpace(cs.w + cs.z, cd.w + cd.z, tEnter, tExit)) return false;
     const int clipAxes = 2;
 #else
@@ -243,6 +272,14 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
 
     float projC = gbufferProjection[2].z;
     float projD = gbufferProjection[3].z;
+    float invNegProjD = -1.0 / projD;
+#ifdef VOXY
+    VoxyDepthZParams vxParams;
+    voxyPrepareDepthZParams(vxDepthTexOpaque, jitterUv, vxParams);
+#elif defined(DISTANT_HORIZONS)
+    float dhProjC = dhProjection[2].z;
+    float invNegDhProjD = -1.0 / dhProjection[3].z;
+#endif
 
     // 轻量时域蓝噪声起始偏移（IGN + 64 帧黄金比例相位）
     float dither = fract(interleavedGradientNoise(gl_FragCoord.xy) + float(frameCounter % 64) * GOLDEN_RATIO);
@@ -250,29 +287,13 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
     float lastGood = 0.0;
     bool hasCandidate = false;
     bool isFirstStep = false;
+    bool hasEndZ = false;
+    float endZ = 1.0;
     float candLo = 0.0;
     float candHi = 1.0;
     float candHiDepth = 1.0;
 
-#ifdef LOD_ACTIVE
-    // LOD 路径每步含双源深度变换，保持单步循环避免多倍内联膨胀。
-    for (int i = 0; i < WATER_SSR_MAX_STEPS && alpha <= 1.0; i++) {
-        vec3 sp = saPx + segPx * alpha;
-        float sceneZ = waterSsrDepth(sp.xy, jitterUv, maxPixel, projC, projD);
-        if (waterSsrDepthHit(sceneZ, sp.z)) {
-            candLo = lastGood;
-            candHi = alpha;
-            candHiDepth = sceneZ;
-            isFirstStep = (i == 0);
-            hasCandidate = true;
-            break;
-        }
-        lastGood = alpha;
-        alpha += curStep;
-        curStep *= WATER_SSR_STEP_GROWTH;
-    }
-#else
-    // 原版主路径保持 4-way 批量预取（3 批 × 4 = 12 步）：最大化 depthtex1 并发访存隐藏 L2 延迟。
+    // 全模式统一 4-way 批量预取（3 批 × 4 = 12 步）：最大化 depthtex1 与 LOD 深度并发访存隐藏 L2 延迟。
     const float g1 = WATER_SSR_STEP_GROWTH;
     const float g2 = g1 * g1;
     const float g3 = g2 * g1;
@@ -284,26 +305,55 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
         float a2 = a1 + step0 * g1;
         float a3 = a2 + step0 * g2;
 
-        float z0 = texelFetch(depthtex1, ivec2(saPx.xy + segPx.xy * a0), 0).r;
-        float z1 = texelFetch(depthtex1, ivec2(saPx.xy + segPx.xy * min(a1, 1.0)), 0).r;
-        float z2 = texelFetch(depthtex1, ivec2(saPx.xy + segPx.xy * min(a2, 1.0)), 0).r;
-        float z3 = texelFetch(depthtex1, ivec2(saPx.xy + segPx.xy * min(a3, 1.0)), 0).r;
+        ivec2 px0 = ivec2(saPx.xy + segPx.xy * a0);
+        ivec2 px1 = ivec2(saPx.xy + segPx.xy * min(a1, 1.0));
+        ivec2 px2 = ivec2(saPx.xy + segPx.xy * min(a2, 1.0));
+        ivec2 px3 = ivec2(saPx.xy + segPx.xy * min(a3, 1.0));
+
+        float z0 = texelFetch(depthtex1, px0, 0).r;
+        float z1 = texelFetch(depthtex1, px1, 0).r;
+        float z2 = texelFetch(depthtex1, px2, 0).r;
+        float z3 = texelFetch(depthtex1, px3, 0).r;
+#ifdef VOXY
+        ivec2 vpx0 = min(px0, vxParams.maxPixel);
+        ivec2 vpx1 = min(px1, vxParams.maxPixel);
+        ivec2 vpx2 = min(px2, vxParams.maxPixel);
+        ivec2 vpx3 = min(px3, vxParams.maxPixel);
+        float vx0 = z0 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx0, 0).r : 1.0;
+        float vx1 = z1 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx1, 0).r : 1.0;
+        float vx2 = z2 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
+        float vx3 = z3 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx3, 0).r : 1.0;
+        z0 = waterSsrDepthFromVoxySamples(z0, vx0, vpx0, projC, invNegProjD, vxParams);
+        z1 = waterSsrDepthFromVoxySamples(z1, vx1, vpx1, projC, invNegProjD, vxParams);
+        z2 = waterSsrDepthFromVoxySamples(z2, vx2, vpx2, projC, invNegProjD, vxParams);
+        z3 = waterSsrDepthFromVoxySamples(z3, vx3, vpx3, projC, invNegProjD, vxParams);
+#elif defined(DISTANT_HORIZONS)
+        float dh0 = z0 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px0, 0).r : 1.0;
+        float dh1 = z1 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px1, 0).r : 1.0;
+        float dh2 = z2 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px2, 0).r : 1.0;
+        float dh3 = z3 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px3, 0).r : 1.0;
+        z0 = waterSsrDepthFromDhSamples(z0, dh0, projC, invNegProjD, dhProjC, invNegDhProjD);
+        z1 = waterSsrDepthFromDhSamples(z1, dh1, projC, invNegProjD, dhProjC, invNegDhProjD);
+        z2 = waterSsrDepthFromDhSamples(z2, dh2, projC, invNegProjD, dhProjC, invNegDhProjD);
+        z3 = waterSsrDepthFromDhSamples(z3, dh3, projC, invNegProjD, dhProjC, invNegDhProjD);
+#endif
 
         if (waterSsrDepthHit(z0, saPx.z + segPx.z * a0)) {
             candLo = lastGood; candHi = a0; candHiDepth = z0;
             isFirstStep = (i == 0); hasCandidate = true; break;
         }
-        if (a1 > 1.0) { lastGood = a0; alpha = a1; break; }
+        // aK > 1.0 时 min(aK, 1.0) 已将 pxK 钉在终点 sbPx.xy，直接透出 zK 供远平面兜底复用，免循环外二次采深度
+        if (a1 > 1.0) { lastGood = a0; alpha = a1; endZ = z1; hasEndZ = true; break; }
         if (waterSsrDepthHit(z1, saPx.z + segPx.z * a1)) {
             candLo = a0; candHi = a1; candHiDepth = z1;
             hasCandidate = true; break;
         }
-        if (a2 > 1.0) { lastGood = a1; alpha = a2; break; }
+        if (a2 > 1.0) { lastGood = a1; alpha = a2; endZ = z2; hasEndZ = true; break; }
         if (waterSsrDepthHit(z2, saPx.z + segPx.z * a2)) {
             candLo = a1; candHi = a2; candHiDepth = z2;
             hasCandidate = true; break;
         }
-        if (a3 > 1.0) { lastGood = a2; alpha = a3; break; }
+        if (a3 > 1.0) { lastGood = a2; alpha = a3; endZ = z3; hasEndZ = true; break; }
         if (waterSsrDepthHit(z3, saPx.z + segPx.z * a3)) {
             candLo = a2; candHi = a3; candHiDepth = z3;
             hasCandidate = true; break;
@@ -312,11 +362,18 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
         alpha = a3 + step0 * g3;
         curStep = step0 * g4;
     }
-#endif
 
-    // 远平面出口兜底：先单次预检终点深度，命中天空时直接跳过精修（避免空射线白跑二分迭代）。
+    // 远平面出口兜底：优先复用批内已采终点深度，仅在 a3 <= 1.0 自然跨出时补采一次，命中天空直接跳过精修。
     if (!hasCandidate && farPlaneExit && alpha > 1.0) {
-        float endZ = waterSsrDepth(sbPx.xy, jitterUv, maxPixel, projC, projD);
+        if (!hasEndZ) {
+            endZ = waterSsrDepth(sbPx.xy, maxPixel, projC, invNegProjD
+#ifdef VOXY
+                                 , vxParams
+#elif defined(DISTANT_HORIZONS)
+                                 , dhProjC, invNegDhProjD
+#endif
+                                 );
+        }
         if (waterSsrValidDepth(endZ) && sbPx.z >= endZ) {
             candLo = lastGood;
             candHi = 1.0;
@@ -330,7 +387,13 @@ bool waterSSR(vec3 viewPos, vec3 reflDirView, float distWorld, vec3 faceNormalVi
     // 统一单路径二分精修与深度/方向验证，并将重建后的 hitViewPos 直接透出给调用方复用。
     float sceneZHit;
     float alphaRefined = waterSsrRefine(saPx, segPx, candLo, candHi, candHiDepth,
-                                        jitterUv, maxPixel, projC, projD, sceneZHit);
+                                        maxPixel, projC, invNegProjD,
+#ifdef VOXY
+                                        vxParams,
+#elif defined(DISTANT_HORIZONS)
+                                        dhProjC, invNegDhProjD,
+#endif
+                                        sceneZHit);
     vec3 spHit = saPx + segPx * alphaRefined;
     float candidateConfidence = waterSsrHitConfidence(spHit.z,
                                                       saPx.z + segPx.z * candLo,

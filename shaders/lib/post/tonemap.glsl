@@ -140,13 +140,23 @@ vec3 Filmic(vec3 x) {
 }
 
 #if TONEMAP == 4
-// OpenDRT v1.1.0（Jed Smith，GPLv3）64^3 3D LUT 查找：LUT 直接以 gamma 1/2.2 烘焙，非晨昏零 pow 直出 sRGB。
+// OpenDRT v1.1.0（Jed Smith，GPLv3）Z 轴堆叠 32^3 x 8 3D LUT 查找：
+// 8 个官方 Look 沿 Z 轴排列（32x32x256），半纹素钳制防跨切片串色；LUT 直接以 gamma 1/2.2 烘焙，非晨昏零 pow 直出 sRGB。
 vec3 openDrtSrgb(vec3 color, float dawnWeight) {
-    vec3 uvw = min(log2(1.0 + 64.0 * color) * (63.0 / (13.0 * 64.0)) + (0.5 / 64.0),
-                   vec3(63.5 / 64.0));
+    const float LUT_SIZE = 32.0;
+    const float LUT_DEPTH = LUT_SIZE * 8.0;
+    const float SLICE_BASE = float(OPENDRT_LOOK) * LUT_SIZE;
+    const vec3 LUT_SCALE = vec3((LUT_SIZE - 1.0) / (13.0 * LUT_SIZE),
+                                (LUT_SIZE - 1.0) / (13.0 * LUT_SIZE),
+                                (LUT_SIZE - 1.0) / (13.0 * LUT_DEPTH));
+    const vec3 LUT_BIAS = vec3(0.5 / LUT_SIZE, 0.5 / LUT_SIZE, (SLICE_BASE + 0.5) / LUT_DEPTH);
+    const vec3 LUT_MAX  = vec3((LUT_SIZE - 0.5) / LUT_SIZE,
+                               (LUT_SIZE - 0.5) / LUT_SIZE,
+                               (SLICE_BASE + LUT_SIZE - 0.5) / LUT_DEPTH);
+    vec3 uvw = min(log2(1.0 + 64.0 * color) * LUT_SCALE + LUT_BIAS, LUT_MAX);
     vec3 srgb = textureLod(colortex4, uvw, 0.0).rgb;
-#ifndef DIM_NO_ATMOSPHERE
-    // 仅晴朗晨昏窗口（uniform 分支，非晨昏零开销）对亮琥珀光轻度恢复纯度；中性高光与浅云顶直通。
+#if OPENDRT_LOOK == 0 && !defined(DIM_NO_ATMOSPHERE)
+    // 仅 Standard 在晴朗晨昏窗口（uniform 分支，非晨昏零开销）对亮琥珀光轻度恢复纯度；其余官方 Look 保持原生观感。
     if (dawnWeight > 0.0) {
         vec3 display = srgbToLinear(srgb);
         vec2 ratio = color.gb / max(color.r, 1e-5);

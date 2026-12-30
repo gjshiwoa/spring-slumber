@@ -226,18 +226,27 @@ vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWor
         sunAzim = mix(sunAzim, fogSunAzim, fogFactor);
     }
 
+#ifdef CLOUDS_2D
+    bool sampleCloud = skyLutValid && fogFactor < 0.999 && reflDirW.y > 0.0;
+    vec2 cloudUv = vec2(0.0);
+    if (sampleCloud) {
+        vec2 oct = encodeHemiOctahedralY(reflDirW);
+        cloudUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
+                       lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)))
+                * (float(SKYBOX_LUT_SIZE) * invAux4);
+    }
+#endif
+
+    // 紧邻并发发射天空 LUT 与云天空盒两路 gaux4 采样，利用下方 skyAirglow 隐藏双路延迟
     vec3 sky = waterSampleSkyLutReuse(sunRect, moonRect, hasSun, hasMoon,
                                       sunAzim, moonAzim, zenithParam, skyDir, sunDirWorld, skyLutValid);
-    sky += skyAirglow(skyDir.y, sunDirWorld.y);
-
     float cloudAlpha = 0.0;
 #ifdef CLOUDS_2D
-    if (skyLutValid && fogFactor < 0.999 && reflDirW.y > 0.0) {
-        vec2 oct = encodeHemiOctahedralY(reflDirW);
-        vec2 cloudUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
-                            lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)))
-                     * (float(SKYBOX_LUT_SIZE) * invAux4);
-        vec4 cloud = textureLod(gaux4, cloudUv, 0.0);
+    vec4 cloud = sampleCloud ? textureLod(gaux4, cloudUv, 0.0) : vec4(0.0);
+#endif
+    sky += skyAirglow(skyDir.y, sunDirWorld.y);
+#ifdef CLOUDS_2D
+    if (sampleCloud) {
         cloudAlpha = cloud.a;
         sky = mix(sky, cloud.rgb, cloudAlpha * (1.0 - fogFactor));
     }

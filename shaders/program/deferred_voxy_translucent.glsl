@@ -20,6 +20,7 @@
 #include "/lib/compat/lod/scene.glsl"
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
+#define WATER_LOD_SIMPLIFIED
 #include "/lib/water/waves.glsl"
 #include "/lib/water/fog.glsl"
 #include "/lib/water/ssr.glsl"

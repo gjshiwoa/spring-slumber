@@ -19,6 +19,8 @@
 #include "/lib/atmosphere/sky.glsl"
 #include "/lib/atmosphere/aerial.glsl"
 #include "/lib/lighting/ambient.glsl"
+// 远景 DH 水面启用编译期精简（跳过视差、双相毛细与亚像素折射守卫），保留阴影/水雾/SSS/SSR 无缝衔接
+#define WATER_LOD_SIMPLIFIED
 #include "/lib/water/waves.glsl"
 #include "/lib/water/fog.glsl"
 #include "/lib/water/ssr.glsl"
@@ -57,9 +59,8 @@ void main() {
     float vanillaDepth = texelFetch(depthtex1, pixel, 0).r;
     if (vanillaDepth < TAA_HAND_DEPTH) discard;
     if (vanillaDepth < 1.0) {
-        vec2 fullUv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
-        vec3 vanillaViewPos = screenToViewCanonical(fullUv, vanillaDepth);
-        if (vanillaViewPos.z >= vViewPos.z - 0.01) discard;
+        float vanillaViewZ = -gbufferProjection[3].z / (vanillaDepth * 2.0 - 1.0 + gbufferProjection[2].z);
+        if (vanillaViewZ >= vViewPos.z - 0.01) discard;
     }
 
     vec2 lm = remapLightmap(vLmcoord);
@@ -74,7 +75,8 @@ void main() {
         vec3 composited = shadeWaterSurface(vViewPos, vColor.rgb, lm,
                                             vSunDirection, vMoonDirection, vLightDirection, vHorizon,
                                             vWaterFlags.x, vDirectLight, sunDiskTrans, moonDiskTrans,
-                                            vSkyAmbient, vWaterFlags.y, vJitter, vFaceNormalW);
+                                            vSkyAmbient, vWaterFlags.y, vJitter, vFaceNormalW,
+                                            vanillaDepth);
         outColor = vec4(composited, 1.0);
     } else {
         vec4 color = vColor;

@@ -35,7 +35,7 @@ in vec2 vBloomUv;
 flat in vec4 vBloomClamp;
 flat in float vSceneScale;
 flat in float vBloomScale;
-#if TONEMAP == 4 && !defined(DIM_NO_ATMOSPHERE)
+#if TONEMAP == 4 && OPENDRT_LOOK == 0 && !defined(DIM_NO_ATMOSPHERE)
 flat in float vOpenDrtDawn;
 #endif
 
@@ -92,7 +92,7 @@ void main() {
     if (COLOR_SATURATION != 1.0) color = mix(vec3(rgbToLuma(color)), color, COLOR_SATURATION);
 
     // Tonemap + sRGB 转换（OpenDRT 非晨昏直出 LUT 免 pow），施加 1-LSB 三角分布抖动消除 8-bit 色带
-#if TONEMAP == 4 && !defined(DIM_NO_ATMOSPHERE)
+#if TONEMAP == 4 && OPENDRT_LOOK == 0 && !defined(DIM_NO_ATMOSPHERE)
     vec3 srgb = applyTonemapToSrgb(color, vOpenDrtDawn);
 #else
     vec3 srgb = applyTonemapToSrgb(color, 0.0);

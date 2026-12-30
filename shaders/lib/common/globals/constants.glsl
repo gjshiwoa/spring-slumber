@@ -343,6 +343,8 @@ const float BLOOM_UPSAMPLE_MIX[5]  = float[5](
 // ---- Tonemap 与色彩滤镜 ----
 // 色调映射算子：0=AgX, 1=Filmic, 2=ACES, 3=Hable, 4=OpenDRT
 #define TONEMAP 4 // [0 1 2 3 4]
+// OpenDRT 官方风格预设：0=Standard, 1=Arriba, 2=Sylvan, 3=Colorful, 4=Aery, 5=Dystopic, 6=Umbra, 7=Base
+#define OPENDRT_LOOK 0 // [0 1 2 3 4 5 6 7]
 #define AGX_LOOK 1 // [0 1]
 const float AGX_EXPOSURE       = 0.71;
 const float AGX_MID_GRAY       = 0.18;
@@ -505,6 +507,15 @@ const vec3  TORCHLIGHT_COLOR            = vec3(1.12, 0.48, 0.17) * PI;
 const float TORCHLIGHT_NEAR_SCALE       = 1.30;
 const float TORCHLIGHT_FLOOR_SCALE      = 0.02;
 const float FORWARD_LIGHTMAP_BRIGHTNESS = 3.0; // 前向轻量半透明亮度补偿
+// 天气（雨 / 雪，gbuffers_weather）：纠正原版蓝雨贴图线性化后的高饱和偏色与过亮/过实观感
+const float WEATHER_RAIN_BLUE_LOW       = 0.10;
+const float WEATHER_RAIN_BLUE_HIGH      = 0.24;
+const float WEATHER_RAIN_DESAT          = 1.00;
+const vec3  WEATHER_RAIN_TINT           = vec3(0.95, 0.98, 1.00);
+const float WEATHER_RAIN_BRIGHTNESS     = 1.50;
+const float WEATHER_SNOW_BRIGHTNESS     = 1.15;
+const float WEATHER_RAIN_ALPHA          = 0.55;
+const float WEATHER_SNOW_ALPHA          = 0.85;
 
 // 全黑环境最低可见地板（按维度区分）
 #ifdef NETHER
@@ -714,14 +725,17 @@ const float WATER_DEJIT_MIN_UPNESS       = 0.5;  // 陡坡 / 瀑布跳过去抖�
 
 #define WAVE_PARALLAX
 #ifdef WAVE_PARALLAX
-const float WAVE_PARALLAX_HEIGHT      = 0.54;
-const float WAVE_PARALLAX_AMP_SCALE   = 2.00;
-const float WAVE_PARALLAX_MAX_SHIFT   = 0.68;
-const float WAVE_PARALLAX_SHORE_DEPTH = 0.80; // 浅岸视差平滑收束水深，避免岸边错位
-const float WAVE_PARALLAX_ANGLE_LOW   = 0.06; // 极小掠角平滑收束视差位移（不影响波面法线）
-const float WAVE_PARALLAX_ANGLE_HIGH  = 0.28;
-const float WAVE_PARALLAX_FP_LOW      = 0.20; // 远距足迹平滑收束视差位移（米）
-const float WAVE_PARALLAX_FP_HIGH     = 0.50;
+const int   WAVE_PARALLAX_STEPS_MIN    = 4;     // 俯视最小步进次数
+const int   WAVE_PARALLAX_STEPS_MAX    = 8;     // 掠视最大步进次数（搭配循环外割线 + 1 步精修消除分层条纹）
+const float WAVE_PARALLAX_HEIGHT       = 1.05;  // 满幅视差包络层厚基准（米）
+const float WAVE_PARALLAX_AMP_SCALE    = 4.20;  // 波幅至视差层厚响应斜率（软饱和兼顾默认与巨浪档）
+const float WAVE_PARALLAX_GRAZING_BIAS = 0.10;  // 掠角步进阻尼偏置（保留中景高度遮挡同时防地平线过拉伸）
+const float WAVE_PARALLAX_MAX_SHIFT    = 2.20;  // 视差沿射线最大行程软上限（米）
+const float WAVE_PARALLAX_SHORE_DEPTH  = 0.80;  // 浅岸视差平滑收束水深，避免岸边错位
+const float WAVE_PARALLAX_ANGLE_LOW    = 0.015; // 极小掠角平滑收束视差位移（保留 4° 以上完整高度遮挡）
+const float WAVE_PARALLAX_ANGLE_HIGH   = 0.07;
+const float WAVE_PARALLAX_FP_LOW       = 0.50;  // 中远距足迹平滑收束视差位移（米）
+const float WAVE_PARALLAX_FP_HIGH      = 1.25;
 #endif
 
 // 水面折射位移强度
@@ -787,6 +801,8 @@ const float WET_NOISE_SCALE       = 1.0 / 38.5; // noisetex.r(~10.5格) + .g(~3.
 const float WET_TOP_NORMAL_LOW    = -1.0;
 const float WET_TOP_NORMAL_HIGH   = 1.0;
 const float WET_SSR_MIN_WETNESS   = 0.03;
+const float WET_SSR_FADE_START    = 112.0; // 雨天湿滑 SSR 中远距淡出起点（格，防数千格 LOD 全屏 SSR 与水洼噪点）
+const float WET_SSR_FADE_END      = 224.0; // 雨天湿滑 SSR 跳过终点（格）
 #endif
 
 #endif

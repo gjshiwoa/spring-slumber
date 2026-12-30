@@ -56,14 +56,43 @@ void main() {
     if (rainStrength <= 0.01 || rainStrength < WET_SSR_MIN_WETNESS) return;
     float depth = texelFetch(depthtex1, pixel, 0).r;
     if (depth < TAA_HAND_DEPTH) return;
-#ifdef LOD_ACTIVE
-    vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
-    vec3 viewPos = screenToViewCanonical(uv, depth);
-    bool lodSurface;
-    if (!lodScenePosition(gl_FragCoord.xy, vJitter, depth, false, viewPos, lodSurface)) return;
+#ifdef VOXY
+    // Voxy 路径：先以标量 viewZ 筛掉纯天空、超距远景（>= 224 格）与前景遮挡，再读 colortex5 与 3D 重建
+    VoxyDepthZParams vxParams;
+    voxyPrepareDepthZParams(vxDepthTexOpaque, vJitter, vxParams);
+    ivec2 vxPx = min(pixel, vxParams.maxPixel);
+    float vxDepth = texelFetch(vxDepthTexOpaque, vxPx, 0).r;
+    float lodZ;
+    bool hasLod = voxyDepthSampleToViewZ(vxDepth, vxPx, vxParams, lodZ);
+    bool hasNative = depth < 1.0;
+    if (!hasNative && !hasLod) return;
+    float nativeZ = hasNative ? (-gbufferProjection[3].z / (depth * 2.0 - 1.0 + gbufferProjection[2].z)) : -1e30;
+    bool lodSurface = hasLod && (!hasNative || lodZ > nativeZ);
+    float surfaceZ = lodSurface ? lodZ : nativeZ;
+    if (-surfaceZ >= WET_SSR_FADE_END) return;
     float frontDepth = texelFetch(depthtex0, pixel, 0).r;
-    if (frontDepth < 1.0 && frontDepth < depth - 1e-6 &&
-        screenToViewCanonical(uv, frontDepth).z > viewPos.z) return;
+    if (frontDepth < 1.0 && frontDepth < depth - 1e-6) {
+        float frontZ = -gbufferProjection[3].z / (frontDepth * 2.0 - 1.0 + gbufferProjection[2].z);
+        if (frontZ > surfaceZ) return;
+    }
+#elif defined(DISTANT_HORIZONS)
+    // DH 早于原版绘制：原版像素（depth < 1.0）零 DH 采样直通；原版天空槽以标量 viewZ 提前筛掉 95%+ 超距 DH 与纯天空
+    bool lodSurface = false;
+    float dhDepth = 1.0;
+    if (depth < 1.0) {
+        if (texelFetch(depthtex0, pixel, 0).r < depth - 1e-6) return;
+    } else {
+        dhDepth = texelFetch(DH_DEPTH_OPAQUE, pixel, 0).r;
+        if (dhDepth <= 0.0 || dhDepth >= 1.0) return;
+        float dhZ = dhDepthToViewZ(dhDepth);
+        if (dhZ >= 0.0 || -dhZ >= WET_SSR_FADE_END) return;
+        float frontDepth = texelFetch(depthtex0, pixel, 0).r;
+        if (frontDepth < 1.0) {
+            float frontZ = -gbufferProjection[3].z / (frontDepth * 2.0 - 1.0 + gbufferProjection[2].z);
+            if (frontZ > dhZ) return;
+        }
+        lodSurface = true;
+    }
 #else
     if (depth >= 1.0) return;
     if (texelFetch(depthtex0, pixel, 0).r < depth - 1e-6) return;
@@ -83,19 +112,30 @@ void main() {
     float wetGate = wetSkyGate * terrainWetnessUpGate(normalWorld.y);
     if (wetGate * rainStrength < WET_SSR_MIN_WETNESS) return;
 
-    // LOD 档已在前景遮挡比较前完成位置重建
-#ifndef LOD_ACTIVE
     vec2 uv = applyInverseJitter(gl_FragCoord.xy / vec2(viewWidth, viewHeight), vJitter);
+#ifdef VOXY
+    vec3 viewPos;
+    if (lodSurface) {
+        if (!voxyDepthSampleViewPosition(vxDepth, vxPx, vxParams.ndcScale, vxParams.ndcOffset, viewPos)) return;
+    } else {
+        viewPos = screenToViewCanonical(uv, depth);
+    }
+#elif defined(DISTANT_HORIZONS)
+    vec3 viewPos = lodSurface ? dhViewPositionFromDepth(uv, dhDepth) : screenToViewCanonical(uv, depth);
+#else
     vec3 viewPos = screenToViewCanonical(uv, depth);
 #endif
+    float distSq = dot(viewPos, viewPos);
+    if (distSq >= WET_SSR_FADE_END * WET_SSR_FADE_END) return;
+    float distWorld = sqrt(distSq);
+    float distFade = 1.0 - smoothstep(WET_SSR_FADE_START, WET_SSR_FADE_END, distWorld);
     vec3 relWorld = viewToRelativeWorld(viewPos);
-    float wet = terrainWetnessFromGate(relWorld.xz + cameraPosition.xz, wetGate);
+    float wet = terrainWetnessFromGate(relWorld.xz + cameraPosition.xz, wetGate) * distFade;
     // 仅按湿度早退，Fresnel 只参与混合权重，避免脚下出现硬边干圈
     if (!(wet >= WET_SSR_MIN_WETNESS)) return;
     vec3 viewDirW = normalize(viewToWorldDirection(viewPos));
     float weight = wet * waterFresnel(viewDirW, normalWorld, false);
     vec2 lm = remapLightmap(gNormalLm.ba);
-    float distWorld = length(viewPos);
 
     // 天光门控仅作用于命中段雾的直射分量；雨天不渲染镜中日月盘（sunVisibility = 0）
     float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);

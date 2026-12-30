@@ -59,8 +59,12 @@ void main() {
 #ifdef FORWARD_HW_BLEND
     // water 族（hand_water / weather）恒在 deferred 之后：直接前向光照并经硬件混合输出
     vec2 lm = remapLightmap(vLmcoord);
+#ifdef WEATHER_PASS
+    outColor = forwardWeatherShade(color, lm, vSkyAmbient);
+#else
     vec3 lit = forwardLightmapShade(srgbToLinear(color.rgb), lm, vSkyAmbient);
     outColor = vec4(lit, color.a);
+#endif
 #else
     if (vAfterDeferred > 0.5) {
         // deferred 之后：光照图前向着色，直通 alpha 交硬件混合；透传 colortex4/5 避免 Vulkan/严格驱动未初始化输出 UB

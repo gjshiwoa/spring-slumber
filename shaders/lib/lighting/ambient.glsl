@@ -1,5 +1,5 @@
 // 帧级光照环境数据（方向性天空盒环境光、纯大气天光、直射辐照度、地平线几何）与前向简单光照（含单 tap 硬阴影）
-// 依赖：uniforms.glsl、constants.glsl、utils/space.glsl
+// 依赖：uniforms.glsl、constants.glsl、utils/space.glsl（WEATHER_PASS 另需 utils/color.glsl）
 #ifndef LIB_LIGHTING_AMBIENT_GLSL
 #define LIB_LIGHTING_AMBIENT_GLSL
 
@@ -203,6 +203,32 @@ vec3 forwardLightmapShade(vec3 albedoLinear, vec2 lm, vec3 skyAmbient) {
 }
 
 #ifdef STAGE_FRAGMENT
+
+#ifdef WEATHER_PASS
+// 天气前向着色（雨 / 雪）：识别原版高饱和蓝色雨滴贴图并压回中性微凉水雾色，同时收敛亮度与雨丝透明度；
+// 雪花近白无蓝色偏，自动保持洁白与较高不透明度，仅避免沿用通用半透明的 3x 过曝补偿
+vec4 forwardWeatherShade(vec4 srgbColor, vec2 lm, vec3 skyAmbient) {
+    float rainBlue = srgbColor.b - 0.5 * (srgbColor.r + srgbColor.g);
+    float rainMask = smoothstep(WEATHER_RAIN_BLUE_LOW, WEATHER_RAIN_BLUE_HIGH, rainBlue);
+
+    // 在 sRGB 域按通道混合保留原版雨丝明暗纹理，避免 srgbToLinear 放大蓝通道纯度
+    float rainValue = mix(rgbToLuma(srgbColor.rgb), srgbColor.b, 0.55);
+    vec3 neutralRainSrgb = vec3(rainValue) * WEATHER_RAIN_TINT;
+    vec3 baseSrgb = mix(srgbColor.rgb, neutralRainSrgb, rainMask * WEATHER_RAIN_DESAT);
+    vec3 albedoLinear = srgbToLinear(clamp(baseSrgb, 0.0, 1.0));
+
+    vec2 lmPow4 = lm * lm;
+    lmPow4 *= lmPow4;
+    vec3 irradiance = skyAmbient * lmPow4.y
+                    + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)
+                    + MIN_AMBIENT;
+    float brightness = mix(WEATHER_SNOW_BRIGHTNESS, WEATHER_RAIN_BRIGHTNESS, rainMask);
+    vec3 lit = (albedoLinear / PI) * irradiance * brightness
+             * underwaterSurfaceColorScale(lm.y);
+    float alpha = srgbColor.a * mix(WEATHER_SNOW_ALPHA, WEATHER_RAIN_ALPHA, rainMask);
+    return vec4(lit, alpha);
+}
+#endif
 
 // shadowtex1 单 tap 硬件 PCF 阴影可见性（供水面与前向实体共用，出屏返回 1）
 float shadowTex1HardVisibility(vec3 shadowOrigin) {

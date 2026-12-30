@@ -75,12 +75,23 @@ void shadowPcfBatch6(vec2 centerUv, float shadowZ, mat2 scaledRot, float metersP
     if (w5 > 1e-4) shadowAccumTranslucent(t5, w5, shadowZ, metersPerShadowZ, airGlassVisSum, waterVisSum, waterDistSum);
 }
 
+// 有效阴影贴图覆盖半径：启用远景 LOD 且原版视距小于 shadowDistance 时，
+// 阴影贴图不含远景 LOD 投射，须在 min(shadowDistance, far) 处提前交接给屏幕空间阴影防过渡亮带。
+float effectiveShadowDistance() {
+#ifdef LOD_ACTIVE
+    return min(shadowDistance, max(far, 16.0));
+#else
+    return shadowDistance;
+#endif
+}
+
 // 阴影贴图采样（返回 RGB 透射可见性，1 = 全亮）；ndl 须传未截断原始值以保证 SSS 背光面法向偏移有效
 // 水面透射按精确水柱光程施加比尔-朗伯日光吸收并乘以 waterSkyAtten（水上俯视对齐水下天光衰减），在 PCF 批外求值全分辨率焦散
 vec3 sampleShadowVisibility(vec3 relativeWorldPos, vec3 normalWorld, vec3 lightDirWorld,
                             float ndl, float distWorld, float sssStrength, float noise,
                             float waterSkyAtten) {
-    if (distWorld > shadowDistance) return vec3(1.0);
+    float effShadowDist = effectiveShadowDistance();
+    if (distWorld > effShadowDist) return vec3(1.0);
 
     // 世界空间法向偏移（随距离与坡度放大），避免自阴影痤疮；
     // 植被背光面翻转偏移方向并按 |ndl| 对称缩放，防止薄片纸片自遮挡吞掉 SSS 与水焦散
@@ -104,7 +115,7 @@ vec3 sampleShadowVisibility(vec3 relativeWorldPos, vec3 normalWorld, vec3 lightD
     float radius = radiusTexels / (distortFactor * float(shadowMapResolution));
 #ifdef SHADOW_SCREEN_SPACE
     bool highTier = baseRadiusTexels > SHADOW_PCF_LOW_TIER_TEXELS
-                 && distWorld < SHADOW_SS_HANDOVER * shadowDistance;
+                 && distWorld < SHADOW_SS_HANDOVER * effShadowDist;
 #else
     bool highTier = baseRadiusTexels > SHADOW_PCF_LOW_TIER_TEXELS;
 #endif
@@ -145,16 +156,16 @@ vec3 sampleShadowVisibility(vec3 relativeWorldPos, vec3 normalWorld, vec3 lightD
         visibility += waterVis * waterTransmit;
     }
 #ifdef SHADOW_SCREEN_SPACE
-    // 0.9D -> D 向全亮平滑淡出，交接给远景屏幕空间阴影
+    // 0.9D -> D 向全亮平滑淡出，交接给远景屏幕空间阴影（低原版视距 + LOD 时按 min(shadowDistance, far) 交接）
     visibility = mix(vec3(1.0), visibility,
-                     remapSaturate(distWorld, SHADOW_SS_HANDOVER * shadowDistance, shadowDistance, 1.0, 0.0));
+                     remapSaturate(distWorld, SHADOW_SS_HANDOVER * effShadowDist, effShadowDist, 1.0, 0.0));
 #endif
     return visibility;
 }
 
 #ifdef SHADOW_SCREEN_SPACE
 
-#ifndef LOD_ACTIVE
+#if !defined(LOD_ACTIVE)
 // 候选步线性 viewZ 厚度窗命中验证（仅窗口深度快筛通过后触发，免 3D 反投影与 6+ 跨循环寄存器）
 bool ssShadowCandidateHit(float depth, float rayWinZ, float rayViewZ,
                           float projC, float projD, float zThickness) {
@@ -162,6 +173,44 @@ bool ssShadowCandidateHit(float depth, float rayWinZ, float rayViewZ,
     float sceneZ = -projD / (depth * 2.0 - 1.0 + projC);
     float dz = sceneZ - rayViewZ;
     return dz > 0.0 && dz < zThickness;
+}
+#elif defined(VOXY)
+// Voxy 候选步线性 viewZ 厚度窗命中验证：无 Voxy 样本时退回原版窗口深度快筛免除法
+bool ssShadowCandidateHitVoxy(float depth, float vxDepth, ivec2 vxPx, float rayWinZ, float rayViewZ,
+                              float projC, float projD, VoxyDepthZParams vxParams, float zThickness) {
+    if (depth < TAA_HAND_DEPTH) return false;
+    float lodZ;
+    if (!voxyDepthSampleToViewZ(vxDepth, vxPx, vxParams, lodZ)) {
+        if (depth >= 1.0 || depth >= rayWinZ) return false;
+        float sceneZ = -projD / (depth * 2.0 - 1.0 + projC);
+        float dz = sceneZ - rayViewZ;
+        return dz > 0.0 && dz < zThickness;
+    }
+    float sceneZ = lodZ;
+    if (depth < 1.0) {
+        float nativeZ = -projD / (depth * 2.0 - 1.0 + projC);
+        sceneZ = max(nativeZ, lodZ);
+    }
+    float dz = sceneZ - rayViewZ;
+    return dz > 0.0 && dz < zThickness;
+}
+#elif defined(DISTANT_HORIZONS)
+// DH 候选步线性 viewZ 厚度窗命中验证：原版走窗口深度快筛，原版天空槽免除法直接比较 DH 闭式厚度窗
+bool ssShadowCandidateHitDh(float depth, float dhDepth, float rayWinZ, float rayViewZ,
+                            float projC, float projD, float dhProjC, float negDhProjD,
+                            float zThickness) {
+    if (depth < TAA_HAND_DEPTH) return false;
+    if (depth < 1.0) {
+        if (depth >= rayWinZ) return false;
+        float sceneZ = -projD / (depth * 2.0 - 1.0 + projC);
+        float dz = sceneZ - rayViewZ;
+        return dz > 0.0 && dz < zThickness;
+    }
+    if (dhDepth <= 0.0 || dhDepth >= 1.0) return false;
+    float denom = dhDepth * 2.0 - 1.0 + dhProjC;
+    if (denom >= 0.0) return false;
+    // sceneZ = negDhProjD / denom < 0；乘负 denom 翻转不等号：rayViewZ < sceneZ < rayViewZ + zThickness
+    return negDhProjD < rayViewZ * denom && negDhProjD > (rayViewZ + zThickness) * denom;
 }
 #endif
 
@@ -190,16 +239,12 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
 
     vec3 origin = viewPos + (lightDirView + normalView) * startBias;
 
-#ifndef LOD_ACTIVE
-    // 近中距（< 0.5D，主阴影贴图高密覆盖、仅需短接触影）走单批 4 步（1 次 4-way 往返），
-    // 远距接管区保持 8 步（2 次 4-way 往返），兼顾低寄存器线性 viewZ 命中与最短串行延迟链
-    int ssSteps = distWorld < 0.5 * shadowDistance ? 4 : SHADOW_SS_STEPS;
+    // 近中距（主阴影贴图高密覆盖、仅需短接触影）走单批 4 步；LOD 下按有效阴影距离保护低视距远景保持 8 步
+    float effShadowDist = effectiveShadowDistance();
+    int ssSteps = distWorld < 0.5 * effShadowDist ? 4 : SHADOW_SS_STEPS;
     int contactSteps = ssSteps == 4 ? 1 : SHADOW_SS_CONTACT_STEPS;
     float invSteps = 1.0 / float(ssSteps);
     float stepLen = rayLength * invSteps;
-#else
-    float stepLen = rayLength / float(SHADOW_SS_STEPS);
-#endif
     vec3 stepVec = lightDirView * stepLen;
 
     // 对称透视投影直算端点与步进齐次坐标（与 screenToViewCanonical 同源，省 2 次 mat4 乘法）
@@ -222,12 +267,19 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
     ivec2 maxPixel = ivec2(bufferSize) - 1;
 
     vec4 clip = clipOrigin + dither * clipStep;
-#ifndef LOD_ACTIVE
-    // 沿视线方向折算 viewZ 厚度窗（等价 3D 径向厚度），配合 4-way 并发预取将未命中路径压缩至 1~2 次延迟往返
+    // 沿视线方向折算 viewZ 厚度窗（等价 3D 径向厚度），免去循环内 3D 反投影
     float zThickness = thickness * (abs(viewPos.z) / max(distWorld, 1e-4));
     float rayViewZ = origin.z + dither * stepVec.z;
     float stepViewZ = stepVec.z;
 
+#ifdef VOXY
+    VoxyDepthZParams vxParams;
+    voxyPrepareDepthZParams(vxDepthTexOpaque, jitterUv, vxParams);
+#elif defined(DISTANT_HORIZONS)
+    float dhProjC = dhProjection[2].z;
+    float negDhProjD = -dhProjection[3].z;
+#endif
+    // 全模式统一 4-way 批量预取（1~2 批 × 4 步）：最大化 depthtex1 与 LOD 深度并发访存，隐藏 L2 延迟
     for (int i = 0; i < ssSteps; i += 4) {
         vec4 c0 = clip;
         vec4 c1 = c0 + clipStep;
@@ -265,6 +317,54 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
         float d2 = texelFetch(depthtex1, px2, 0).r;
         float d3 = texelFetch(depthtex1, px3, 0).r;
 
+#ifdef VOXY
+        ivec2 vpx0 = min(px0, vxParams.maxPixel);
+        ivec2 vpx1 = min(px1, vxParams.maxPixel);
+        ivec2 vpx2 = min(px2, vxParams.maxPixel);
+        ivec2 vpx3 = min(px3, vxParams.maxPixel);
+        float vx0 = d0 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx0, 0).r : 1.0;
+        float vx1 = (v1 && d1 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx1, 0).r : 1.0;
+        float vx2 = (v2 && d2 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
+        float vx3 = (v3 && d3 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx3, 0).r : 1.0;
+
+        if (ssShadowCandidateHitVoxy(d0, vx0, vpx0, c0.z * iw0 * 0.5 + 0.5, rayViewZ,
+                                     projC, projD, vxParams, zThickness))
+            return max(float(i - contactSteps), 0.0) * invSteps;
+        if (!v1) break;
+        if (ssShadowCandidateHitVoxy(d1, vx1, vpx1, c1.z * iw1 * 0.5 + 0.5, rayViewZ + stepViewZ,
+                                     projC, projD, vxParams, zThickness))
+            return max(float(i + 1 - contactSteps), 0.0) * invSteps;
+        if (!v2) break;
+        if (ssShadowCandidateHitVoxy(d2, vx2, vpx2, c2.z * iw2 * 0.5 + 0.5, rayViewZ + stepViewZ * 2.0,
+                                     projC, projD, vxParams, zThickness))
+            return max(float(i + 2 - contactSteps), 0.0) * invSteps;
+        if (!v3) break;
+        if (ssShadowCandidateHitVoxy(d3, vx3, vpx3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0,
+                                     projC, projD, vxParams, zThickness))
+            return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+#elif defined(DISTANT_HORIZONS)
+        // 仅对原版天空槽位并发发射 DH 不透明深度读取，保持 4-way 内存级并行度
+        float dh0 = d0 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px0, 0).r : 1.0;
+        float dh1 = (v1 && d1 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px1, 0).r : 1.0;
+        float dh2 = (v2 && d2 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px2, 0).r : 1.0;
+        float dh3 = (v3 && d3 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px3, 0).r : 1.0;
+
+        if (ssShadowCandidateHitDh(d0, dh0, c0.z * iw0 * 0.5 + 0.5, rayViewZ,
+                                   projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i - contactSteps), 0.0) * invSteps;
+        if (!v1) break;
+        if (ssShadowCandidateHitDh(d1, dh1, c1.z * iw1 * 0.5 + 0.5, rayViewZ + stepViewZ,
+                                   projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 1 - contactSteps), 0.0) * invSteps;
+        if (!v2) break;
+        if (ssShadowCandidateHitDh(d2, dh2, c2.z * iw2 * 0.5 + 0.5, rayViewZ + stepViewZ * 2.0,
+                                   projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 2 - contactSteps), 0.0) * invSteps;
+        if (!v3) break;
+        if (ssShadowCandidateHitDh(d3, dh3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0,
+                                   projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+#else
         if (ssShadowCandidateHit(d0, c0.z * iw0 * 0.5 + 0.5, rayViewZ, projC, projD, zThickness))
             return max(float(i - contactSteps), 0.0) * invSteps;
         if (!v1) break;
@@ -276,41 +376,12 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
         if (!v3) break;
         if (ssShadowCandidateHit(d3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0, projC, projD, zThickness))
             return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+#endif
         rayViewZ += stepViewZ * 4.0;
     }
-#else
-    float thicknessSq = thickness * thickness;
-    vec2 projXY = 1.0 / vec2(projX, projY);
-    vec2 inverseHalfScale = 1.0 / halfScale;
-    vec2 sceneNdcScale = inverseHalfScale / bufferSize;
-    vec2 sceneNdcOffset = -bufOffset * inverseHalfScale;
-    vec3 pBase = origin + dither * stepVec;
-
-    for (int i = 0; i < SHADOW_SS_STEPS; i++) {
-        // clip.w <= 0 表示射线越过近平面到相机后方，必须提前终止
-        if (clip.w <= 0.0) break;
-
-        float invW = 1.0 / clip.w;
-        vec2 ndc = clip.xy * invW;
-        vec2 bufUv = ndc * halfScale + bufOffset;
-        if (any(lessThan(bufUv, vec2(0.0))) || any(greaterThanEqual(bufUv, bufferLimit))) break;
-
-        ivec2 scenePixel = clamp(ivec2(bufUv * bufferSize), ivec2(0), maxPixel);
-        float depth = texelFetch(depthtex1, scenePixel, 0).r;
-        if (depth >= TAA_HAND_DEPTH) {
-            vec3 p = pBase + float(i) * stepVec;
-            vec2 sceneNdc = (vec2(scenePixel) + 0.5) * sceneNdcScale + sceneNdcOffset;
-            vec3 scene = vec3(sceneNdc * projXY, -1.0) * (projD / (depth * 2.0 - 1.0 + projC));
-            if (lodOpaqueBackgroundPosition(vec2(scenePixel) + 0.5, jitterUv, depth, scene)
-             && dot(scene, scene) < dot(p, p) && dot(scene - p, scene - p) < thicknessSq)
-                return max(float(i - SHADOW_SS_CONTACT_STEPS), 0.0) / float(SHADOW_SS_STEPS);
-        }
-        clip += clipStep;
-    }
-#endif
 
     // miss 路径远场缩放与渲染边界向全亮淡出（命中分支已在循环内返回，保留远景接管影）
-    float visibility = remapSaturate(distWorld, SHADOW_SS_HANDOVER * shadowDistance, shadowDistance,
+    float visibility = remapSaturate(distWorld, SHADOW_SS_HANDOVER * effShadowDist, effShadowDist,
                                      1.0, SHADOW_SS_FAR_SCALE);
     float edgeFade = remapSaturate(distWorld, SHADOW_SS_EDGE_START * far, SHADOW_SS_EDGE_END * far,
                                    1.0, 0.0);

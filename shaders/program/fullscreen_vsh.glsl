@@ -50,7 +50,7 @@ out vec2 vBloomUv;
 flat out vec4 vBloomClamp;
 flat out float vSceneScale;
 flat out float vBloomScale;
-#if TONEMAP == 4 && !defined(DIM_NO_ATMOSPHERE)
+#if TONEMAP == 4 && OPENDRT_LOOK == 0 && !defined(DIM_NO_ATMOSPHERE)
 flat out float vOpenDrtDawn;
 #endif
 #endif
@@ -106,7 +106,7 @@ void main() {
     // 能量守恒线性混合：mix(scene * exposure, bloom * exposure, s) = scene * ((1 - s) * exposure) + bloom * (s * exposure)
     vSceneScale = (1.0 - bloomStrength) * vExposure;
     vBloomScale = bloomStrength * vExposure;
-#if TONEMAP == 4 && !defined(DIM_NO_ATMOSPHERE)
+#if TONEMAP == 4 && OPENDRT_LOOK == 0 && !defined(DIM_NO_ATMOSPHERE)
     float openDrtPhase = 0.25 - abs(fract(sunAngle + 0.25) - 0.5);
     vOpenDrtDawn = smoothstep(-0.006, 0.001, openDrtPhase)
                  * (1.0 - smoothstep(0.005, 0.021, openDrtPhase))

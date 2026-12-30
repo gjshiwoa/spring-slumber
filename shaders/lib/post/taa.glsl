@@ -48,7 +48,7 @@ vec3 closestDepthCross(ivec2 pixel, float centerDepth, ivec2 resolution,
 
 #ifdef LOD_ACTIVE
 // 十字邻域选取最近真实观察深度用于重投影，同时输出中心像素真实位置、最远几何线性深度与是否含天空。
-vec3 closestLodDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
+vec3 closestLodDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv, vec2 invViewSize, vec2 projInvXY,
 #ifdef TAA_DH_STABILITY
                           out bool dhOnly,
 #endif
@@ -68,37 +68,272 @@ vec3 closestLodDepthCross(ivec2 pixel, ivec2 resolution, vec2 jitterUv,
 #ifdef TAA_DH_STABILITY
     dhOnly = true;
 #endif
-    for (int i = 0; i < 5; i++) {
-        ivec2 tapPixel = i == 0 ? pixel : clamp(pixel + taaCrossOffsets[i - 1], ivec2(0), resolution - 1);
-        vec2 bufferPx = vec2(tapPixel) + 0.5;
-        float nativeDepth = texelFetch(depthtex0, tapPixel, 0).r;
-        vec2 fullUv = applyInverseJitter(bufferPx / vec2(viewWidth, viewHeight), jitterUv);
-        vec3 viewPos = screenToViewCanonical(fullUv, nativeDepth);
-        bool lodSurface;
-        bool valid = lodScenePosition(bufferPx, jitterUv, nativeDepth, true, viewPos, lodSurface);
+#if defined(DISTANT_HORIZONS) && !defined(VOXY)
+    // DH 路径：并发发射 5 路原版深度加载；纯近景原版十字走窗口深度无除法快路径，免 DH 纹理读取与 5 次除法。
+    ivec2 maxPixel = resolution - 1;
+    int xL = max(pixel.x - 1, 0);
+    int xR = min(pixel.x + 1, maxPixel.x);
+    int yD = max(pixel.y - 1, 0);
+    int yU = min(pixel.y + 1, maxPixel.y);
+
+    float d0 = texelFetch(depthtex0, pixel, 0).r;
+    float d1 = texelFetch(depthtex0, ivec2(xR, pixel.y), 0).r;
+    float d2 = texelFetch(depthtex0, ivec2(xL, pixel.y), 0).r;
+    float d3 = texelFetch(depthtex0, ivec2(pixel.x, yU), 0).r;
+    float d4 = texelFetch(depthtex0, ivec2(pixel.x, yD), 0).r;
+
+    float projC = gbufferProjection[2].z;
+    float projD = gbufferProjection[3].z;
+    float maxD = max(d0, max(max(d1, d2), max(d3, d4)));
+    float dhNearWinZ = dhNearPlane > 1e-4 ? 0.5 * (1.0 - projC + projD / dhNearPlane) : 0.0;
+    if (maxD < 1.0 && (d0 < TAA_HAND_DEPTH || d0 <= dhNearWinZ)) {
 #ifdef TAA_DH_STABILITY
-        dhOnly = dhOnly && lodSurface;
+        dhOnly = false;
 #endif
-        bool hand = valid && !lodSurface && nativeDepth < TAA_HAND_DEPTH;
-        float distance = valid ? (hand ? nativeDepth - 1.0 : -viewPos.z) : 1e30;
+        closestDepth = d0;
+        if (d1 < closestDepth) { closestPixel = ivec2(xR, pixel.y); closestDepth = d1; }
+        if (d2 < closestDepth) { closestPixel = ivec2(xL, pixel.y); closestDepth = d2; }
+        if (d3 < closestDepth) { closestPixel = ivec2(pixel.x, yU); closestDepth = d3; }
+        if (d4 < closestDepth) { closestPixel = ivec2(pixel.x, yD); closestDepth = d4; }
+        isSky = false;
+        centerIsSky = false;
+        isHand = closestDepth < TAA_HAND_DEPTH;
+        centerIsHand = d0 < TAA_HAND_DEPTH;
+        float closestLinearZ = projD / (closestDepth * 2.0 - 1.0 + projC);
+        float maxGeoD = 0.0;
+        if (d0 >= TAA_HAND_DEPTH) maxGeoD = max(maxGeoD, d0);
+        if (d1 >= TAA_HAND_DEPTH) maxGeoD = max(maxGeoD, d1);
+        if (d2 >= TAA_HAND_DEPTH) maxGeoD = max(maxGeoD, d2);
+        if (d3 >= TAA_HAND_DEPTH) maxGeoD = max(maxGeoD, d3);
+        if (d4 >= TAA_HAND_DEPTH) maxGeoD = max(maxGeoD, d4);
+        if (maxGeoD > 0.0) {
+            float farZ = maxGeoD == closestDepth ? closestLinearZ : (projD / (maxGeoD * 2.0 - 1.0 + projC));
+            farthestGeoLinearDepth = min(farZ, TAA_DEPTH_SENTINEL * 0.99);
+        }
+        vec2 anchorUv = applyInverseJitter((vec2(closestPixel) + 0.5) * invViewSize, jitterUv);
+        anchorViewPos = vec3((anchorUv * 2.0 - 1.0) * projInvXY * closestLinearZ, -closestLinearZ);
+        if (closestPixel == pixel) {
+            centerViewPos = anchorViewPos;
+        } else {
+            float centerLinearZ = d0 == maxGeoD ? farthestGeoLinearDepth : (projD / (d0 * 2.0 - 1.0 + projC));
+            vec2 centerUv = applyInverseJitter((vec2(pixel) + 0.5) * invViewSize, jitterUv);
+            centerViewPos = vec3((centerUv * 2.0 - 1.0) * projInvXY * centerLinearZ, -centerLinearZ);
+        }
+        return vec3(vec2(closestPixel) + 0.5, closestDepth);
+    }
+
+    float dh0 = d0 >= 1.0 ? texelFetch(DH_DEPTH_VISIBLE, pixel, 0).r : 1.0;
+    float dh1 = d1 >= 1.0 ? texelFetch(DH_DEPTH_VISIBLE, ivec2(xR, pixel.y), 0).r : 1.0;
+    float dh2 = d2 >= 1.0 ? texelFetch(DH_DEPTH_VISIBLE, ivec2(xL, pixel.y), 0).r : 1.0;
+    float dh3 = d3 >= 1.0 ? texelFetch(DH_DEPTH_VISIBLE, ivec2(pixel.x, yU), 0).r : 1.0;
+    float dh4 = d4 >= 1.0 ? texelFetch(DH_DEPTH_VISIBLE, ivec2(pixel.x, yD), 0).r : 1.0;
+
+    float dhProjC = dhProjection[2].z;
+    float dhProjD = dhProjection[3].z;
+
+    ivec2 tapPixels[5] = ivec2[5](
+        pixel, ivec2(xR, pixel.y), ivec2(xL, pixel.y), ivec2(pixel.x, yU), ivec2(pixel.x, yD)
+    );
+    float nativeDepths[5] = float[5](d0, d1, d2, d3, d4);
+    float dhDepths[5] = float[5](dh0, dh1, dh2, dh3, dh4);
+
+    float closestDhDepth = 1.0;
+    bool closestIsLod = false;
+    bool centerIsLod = false;
+    float closestLinearZ = 1.0;
+    float centerLinearZ = 1.0;
+
+    for (int i = 0; i < 5; i++) {
+        float nd = nativeDepths[i];
+        float dd = dhDepths[i];
+        bool tapNative = nd < 1.0;
+        bool tapLod = false;
+        float linearZ = 0.0;
+        if (tapNative) {
+            linearZ = projD / (nd * 2.0 - 1.0 + projC);
+            // 仅在中心像素且原版深度远于 dhNearPlane 时检验是否有 dh_water 半透明位于原版地形前方
+            if (i == 0 && nd >= TAA_HAND_DEPTH && linearZ > dhNearPlane) {
+                float dhVis = texelFetch(DH_DEPTH_VISIBLE, pixel, 0).r;
+                if (dhVis > 0.0 && dhVis < 1.0 && dhVis < texelFetch(DH_DEPTH_OPAQUE_POST, pixel, 0).r) {
+                    float dhLinearZ = dhProjD / (dhVis * 2.0 - 1.0 + dhProjC);
+                    if (dhLinearZ > 0.0 && dhLinearZ < linearZ) {
+                        tapNative = false;
+                        tapLod = true;
+                        linearZ = dhLinearZ;
+                        dd = dhVis;
+                        dh0 = dhVis;
+                    }
+                }
+            }
+        } else if (dd > 0.0 && dd < 1.0) {
+            linearZ = dhProjD / (dd * 2.0 - 1.0 + dhProjC);
+            tapLod = linearZ > 0.0;
+        }
+        bool valid = tapNative || tapLod;
+#ifdef TAA_DH_STABILITY
+        dhOnly = dhOnly && tapLod;
+#endif
+        bool hand = tapNative && nd < TAA_HAND_DEPTH;
+        float distance = valid ? (hand ? nd - 1.0 : linearZ) : 1e30;
         if (!valid) curHasSky = true;
         if (i == 0) {
-            centerViewPos = viewPos;
             centerIsSky = !valid;
             centerIsHand = hand;
+            centerIsLod = tapLod;
+            centerLinearZ = linearZ;
         }
         if (valid && !hand) {
-            farthestGeoLinearDepth = max(farthestGeoLinearDepth, min(-viewPos.z, TAA_DEPTH_SENTINEL * 0.99));
+            farthestGeoLinearDepth = max(farthestGeoLinearDepth, min(linearZ, TAA_DEPTH_SENTINEL * 0.99));
         }
         if (i == 0 || distance < closestDistance) {
-            closestPixel = tapPixel;
-            closestDepth = nativeDepth;
+            closestPixel = tapPixels[i];
+            closestDepth = nd;
+            closestDhDepth = dd;
+            closestIsLod = tapLod;
+            closestLinearZ = linearZ;
             closestDistance = distance;
-            anchorViewPos = viewPos;
             isSky = !valid;
             isHand = hand;
         }
     }
+
+    vec2 anchorUv = applyInverseJitter((vec2(closestPixel) + 0.5) * invViewSize, jitterUv);
+    if (closestIsLod) {
+        anchorViewPos = dhViewPositionFromDepth(anchorUv, closestDhDepth);
+    } else {
+        float z = isSky ? (projD / (1.0 + projC)) : closestLinearZ;
+        anchorViewPos = vec3((anchorUv * 2.0 - 1.0) * projInvXY * z, -z);
+    }
+    if (closestPixel == pixel) {
+        centerViewPos = anchorViewPos;
+    } else if (!centerIsSky) {
+        vec2 centerUv = applyInverseJitter((vec2(pixel) + 0.5) * invViewSize, jitterUv);
+        if (centerIsLod) {
+            centerViewPos = dhViewPositionFromDepth(centerUv, dh0);
+        } else {
+            centerViewPos = vec3((centerUv * 2.0 - 1.0) * projInvXY * centerLinearZ, -centerLinearZ);
+        }
+    }
+#else
+    // Voxy 路径：单次 textureSize + 5 路并发原版/Voxy 双深度加载，标量闭式择近后仅对锚点与中心做 3D 重建。
+    VoxyDepthZParams vxParams;
+    voxyPrepareDepthZParams(vxDepthTexOpaque, jitterUv, vxParams);
+
+    ivec2 maxPixel = resolution - 1;
+    int xL = max(pixel.x - 1, 0);
+    int xR = min(pixel.x + 1, maxPixel.x);
+    int yD = max(pixel.y - 1, 0);
+    int yU = min(pixel.y + 1, maxPixel.y);
+
+    ivec2 tapPixels[5] = ivec2[5](
+        pixel, ivec2(xR, pixel.y), ivec2(xL, pixel.y), ivec2(pixel.x, yU), ivec2(pixel.x, yD)
+    );
+    ivec2 vpx0 = min(tapPixels[0], vxParams.maxPixel);
+    ivec2 vpx1 = min(tapPixels[1], vxParams.maxPixel);
+    ivec2 vpx2 = min(tapPixels[2], vxParams.maxPixel);
+    ivec2 vpx3 = min(tapPixels[3], vxParams.maxPixel);
+    ivec2 vpx4 = min(tapPixels[4], vxParams.maxPixel);
+
+    float d0 = texelFetch(depthtex0, tapPixels[0], 0).r;
+    float d1 = texelFetch(depthtex0, tapPixels[1], 0).r;
+    float d2 = texelFetch(depthtex0, tapPixels[2], 0).r;
+    float d3 = texelFetch(depthtex0, tapPixels[3], 0).r;
+    float d4 = texelFetch(depthtex0, tapPixels[4], 0).r;
+
+    float vop0 = d0 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx0, 0).r : 1.0;
+    float vop1 = d1 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx1, 0).r : 1.0;
+    float vop2 = d2 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
+    float vop3 = d3 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx3, 0).r : 1.0;
+    float vop4 = d4 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx4, 0).r : 1.0;
+
+    float vtr0 = d0 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexTrans, vpx0, 0).r : 1.0;
+    float vtr1 = d1 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexTrans, vpx1, 0).r : 1.0;
+    float vtr2 = d2 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexTrans, vpx2, 0).r : 1.0;
+    float vtr3 = d3 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexTrans, vpx3, 0).r : 1.0;
+    float vtr4 = d4 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexTrans, vpx4, 0).r : 1.0;
+
+    ivec2 vxPixels[5] = ivec2[5](vpx0, vpx1, vpx2, vpx3, vpx4);
+    float nativeDepths[5] = float[5](d0, d1, d2, d3, d4);
+    float vxOpDepths[5] = float[5](vop0, vop1, vop2, vop3, vop4);
+    float vxTrDepths[5] = float[5](vtr0, vtr1, vtr2, vtr3, vtr4);
+
+    float projC = gbufferProjection[2].z;
+    float projD = gbufferProjection[3].z;
+
+    ivec2 closestVxPixel = vpx0;
+    float closestVxDepth = 1.0;
+    bool closestIsLod = false;
+    float closestLinearZ = 1.0;
+    float centerVxDepth = 1.0;
+    bool centerIsLod = false;
+    float centerLinearZ = 1.0;
+
+    for (int i = 0; i < 5; i++) {
+        float nd = nativeDepths[i];
+        bool tapNative = nd < 1.0;
+        bool hand = tapNative && nd < TAA_HAND_DEPTH;
+        bool tapLod = false;
+        float linearZ = tapNative ? (projD / (nd * 2.0 - 1.0 + projC)) : 0.0;
+        float bestVxD = 1.0;
+        if (!hand) {
+            float opD = vxOpDepths[i];
+            float trD = vxTrDepths[i];
+            bool hasOp = opD > 0.0 && opD < 1.0;
+            bool hasTr = trD > 0.0 && trD < 1.0;
+            if (hasOp || hasTr) {
+                bestVxD = (hasOp && hasTr) ? min(opD, trD) : (hasOp ? opD : trD);
+                float lodZ;
+                if (voxyDepthSampleToViewZ(bestVxD, vxPixels[i], vxParams, lodZ)
+                    && (!tapNative || -lodZ < linearZ)) {
+                    linearZ = -lodZ;
+                    tapLod = true;
+                }
+            }
+        }
+        bool valid = tapNative || tapLod;
+        float distance = valid ? (hand ? nd - 1.0 : linearZ) : 1e30;
+        if (!valid) curHasSky = true;
+        if (i == 0) {
+            centerIsSky = !valid;
+            centerIsHand = hand;
+            centerIsLod = tapLod;
+            centerVxDepth = bestVxD;
+            centerLinearZ = linearZ;
+        }
+        if (valid && !hand) {
+            farthestGeoLinearDepth = max(farthestGeoLinearDepth, min(linearZ, TAA_DEPTH_SENTINEL * 0.99));
+        }
+        if (i == 0 || distance < closestDistance) {
+            closestPixel = tapPixels[i];
+            closestDepth = nd;
+            closestVxPixel = vxPixels[i];
+            closestVxDepth = bestVxD;
+            closestIsLod = tapLod;
+            closestLinearZ = linearZ;
+            closestDistance = distance;
+            isSky = !valid;
+            isHand = hand;
+        }
+    }
+
+    if (closestIsLod) {
+        voxyDepthSampleViewPosition(closestVxDepth, closestVxPixel, vxParams.ndcScale, vxParams.ndcOffset, anchorViewPos);
+    } else {
+        vec2 anchorUv = applyInverseJitter((vec2(closestPixel) + 0.5) * invViewSize, jitterUv);
+        float z = isSky ? (projD / (1.0 + projC)) : closestLinearZ;
+        anchorViewPos = vec3((anchorUv * 2.0 - 1.0) * projInvXY * z, -z);
+    }
+    if (closestPixel == pixel) {
+        centerViewPos = anchorViewPos;
+    } else if (!centerIsSky) {
+        if (centerIsLod) {
+            voxyDepthSampleViewPosition(centerVxDepth, vpx0, vxParams.ndcScale, vxParams.ndcOffset, centerViewPos);
+        } else {
+            vec2 centerUv = applyInverseJitter((vec2(pixel) + 0.5) * invViewSize, jitterUv);
+            centerViewPos = vec3((centerUv * 2.0 - 1.0) * projInvXY * centerLinearZ, -centerLinearZ);
+        }
+    }
+#endif
     return vec3(vec2(closestPixel) + 0.5, closestDepth);
 }
 #endif
@@ -421,11 +656,17 @@ float taaHistoryDepthRangeConfidence(vec2 historyUV, vec2 viewSize,
                                      float anchorLinearDepth, float geoDepthShift,
                                      float projC, float projD,
 #endif
+#ifdef TAA_DH_STABILITY
+                                     out float outCenterHistDepth,
+#endif
                                      bool curHasGeo, bool curHasSky, bool isHand) {
     const float skyThreshold = TAA_DEPTH_SENTINEL * 0.999;
     ivec2 maxPixel = ivec2(viewSize) - 1;
     ivec2 centerPixel = clamp(ivec2(historyUV * viewSize), ivec2(0), maxPixel);
     float centerDepth = texelFetch(colortex3, centerPixel, 0).a;
+#ifdef TAA_DH_STABILITY
+    outCenterHistDepth = centerDepth;
+#endif
 
     float tol = 0.0;
     if (isSky) {
@@ -584,7 +825,7 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #ifdef TAA_DH_STABILITY
     bool dhOnly;
 #endif
-    vec3 closest = closestLodDepthCross(renderPixel, renderRes, jitterUV,
+    vec3 closest = closestLodDepthCross(renderPixel, renderRes, jitterUV, invViewSize, projInvXY,
 #ifdef TAA_DH_STABILITY
                                         dhOnly,
 #endif
@@ -665,13 +906,18 @@ vec3 resolveTAA(vec2 uv, ivec2 pixel, vec2 jitterUV, float invExposure, float ex
 #ifdef LOD_ACTIVE
         float curMaxPrevDepth = (!isSky && !isHand && farthestGeoLinearDepth > 0.0)
                               ? max(farthestGeoLinearDepth + geoDepthShift, 0.0) : expectedLinearDepth;
-        depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, centerIsSky,
-                                                   curMinPrevDepth, curMaxPrevDepth, !isSky, curHasSky, isHand);
 #ifdef TAA_DH_STABILITY
-        // 细面与其背后的山坡交替覆盖时，仅在两层相对视差不足半个像素时缓和深度重置。
+        float prevDepth;
+#endif
+        depthConf = taaHistoryDepthRangeConfidence(historyUV, viewSize, expectedLinearDepth, centerIsSky,
+                                                   curMinPrevDepth, curMaxPrevDepth,
+#ifdef TAA_DH_STABILITY
+                                                   prevDepth,
+#endif
+                                                   !isSky, curHasSky, isHand);
+#ifdef TAA_DH_STABILITY
+        // 细面与其背后的山坡交替覆盖时，复用已读取的历史中心深度，仅在两层相对视差不足半个像素时缓和深度重置。
         if (depthConf == 0.0 && dhCoverage > 0.0 && expectedLinearDepth > 0.0) {
-            ivec2 prevPixel = min(ivec2(historyUV * viewSize), ivec2(viewSize) - 1);
-            float prevDepth = texelFetch(colortex3, prevPixel, 0).a;
             if (prevDepth > 0.0 && prevDepth < TAA_DEPTH_SENTINEL * 0.999) {
                 float gap = abs(prevDepth - expectedLinearDepth) / min(prevDepth, expectedLinearDepth);
                 depthConf = 0.95 * dhCoverage * (1.0 - smoothstep(0.08, 0.30, gap))

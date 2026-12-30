@@ -17,6 +17,7 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
     if (!voxyDepthViewPosition(vxDepthTexTrans, bufferPx, jitterUv, viewPos)) return color;
 
     float bgDepth = texelFetch(depthtex1, pixel, 0).r;
+    if (bgDepth < TAA_HAND_DEPTH) return color;
     // 原版天空跳过远平面重建，仅在存在不透明背景时做深度遮挡比较
     vec3 bgViewPos = vec3(0.0);
     if (bgDepth < 1.0) {
@@ -29,10 +30,10 @@ vec3 compositeVoxyTranslucent(vec3 color, vec2 bufferPx, vec2 jitterUv,
     vec4 texcolor = texelFetch(colortex16, pixel, 0);
     vec2 lm = remapLightmap(unpack16To2x8((abs(detail.b) - 1.0) / 65535.0));
     if (detail.b < 0.0) {
-        vec3 normalW = normalize(mat3(vxModelViewInv) * decodeOctahedral(detail.rg));
+        vec3 normalW = normalize(lodNormalToWorld(decodeOctahedral(detail.rg)));
         color = shadeWaterSurface(viewPos, texcolor.rgb, lm, sunDirection, moonDirection,
             lightDirection, horizon, skyLutValid, directLight, sunDiskTrans, moonDiskTrans,
-            skyAmbient, snapshotDecodeScale, jitterUv, normalW);
+            skyAmbient, snapshotDecodeScale, jitterUv, normalW, bgDepth);
     } else {
         vec3 lit = forwardLightmapShade(srgbToLinear(texcolor.rgb), lm, skyAmbient);
         color = mix(color, lit, texcolor.a);

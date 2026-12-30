@@ -10,14 +10,13 @@
 const float WAVE_REFL_PARA_INV_SPAN = 1.0 / (WAVE_REFL_PARA_FILTER_HIGH - WAVE_REFL_PARA_FILTER_LOW);
 
 // 水面主着色入口，返回线性 HDR 颜色。
-// bgDecode 为背景快照（gaux1）曝光解码系数；faceNormalW 为未定向的几何面世界法线。
+// bgDecode 为背景快照（gaux1）曝光解码系数；faceNormalW 为未定向的几何面世界法线；
+// centerBgDepth 为调用方预读取的当前像素 depthtex1 深度（供 dh_water / deferred3 复用免二次读取）。
 vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
                        vec3 sunDirWorld, vec3 moonDirWorld, vec3 lightDirWorld, vec3 horizon,
                        float skyLutValid, vec3 directLight, vec4 sunDiskTrans, vec3 moonDiskTrans,
-                       vec3 skyAmbient, float bgDecode, vec2 jitterUv, vec3 faceNormalW) {
-    // 尽早发射中心背景深度读取，利用随后的去抖与坐标变换隐藏 depthtex1 LGSB 延迟。
-    float centerBgDepth = texelFetch(depthtex1, ivec2(gl_FragCoord.xy), 0).r;
-
+                       vec3 skyAmbient, float bgDecode, vec2 jitterUv, vec3 faceNormalW,
+                       float centerBgDepth) {
     bool underwater = isEyeInWater == 1;
     float faceUpness = abs(faceNormalW.y);
     bool isHorizontal = faceUpness >= WATER_DEJIT_MIN_UPNESS;
@@ -30,7 +29,7 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
         vec3 dejitDir = normalize(screenToViewCanonical(centerFullUv, 1.0));
         float s = dot(upV, viewPos) / dot(upV, dejitDir);
 #ifdef LOD_ACTIVE
-        float planarLimit = lodBoundaryDistance() * 4.0;
+        float planarLimit = boundaryFogDistance() * 4.0;
 #else
         float planarLimit = far * 4.0;
 #endif
@@ -80,12 +79,12 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
 #endif
 
     // 消费预发射的中心不透明背景深度：同时驱动浅岸折射深度衰减、近岸抑波，并供折射守卫直接复用距离与坐标。
-    vec3 centerBgViewPos = screenToViewCanonical(centerFullUv, centerBgDepth);
     bool centerBgValid = centerBgDepth < 1.0;
+    vec3 centerBgViewPos = centerBgValid ? screenToViewCanonical(centerFullUv, centerBgDepth) : vec3(0.0);
 #ifdef LOD_ACTIVE
     centerBgValid = lodOpaqueBackgroundPosition(gl_FragCoord.xy, jitterUv, centerBgDepth, centerBgViewPos);
 #endif
-    float centerBgDist = length(centerBgViewPos);
+    float centerBgDist = centerBgValid ? length(centerBgViewPos) : 1e6;
     float centerDeep = centerBgValid ? max(centerBgDist - distWorld, 0.0) : WATER_REFRACTION_DEPTH_FADE;
 
     // 解析各向异性像素足迹：天然耦合视距、掠视余弦与 TAAU/SR 渲染分辨率，统一原版与 Voxy 水面。
@@ -117,34 +116,30 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
 #endif
     float capAmp = baseWaveAmp * capAmpScale;
 
-    // 统一预计算前 2 级主涌足迹权重，供单步视差与法线求值共享（消除 hasFpCache 分支与多步展开膨胀）。
+    // 统一预计算前 4 级主涌足迹权重，供多步 POM 视差遮挡与法线求值共享（免重复足迹求值）。
     float fpWCache[WAVE_PARALLAX_OCTAVES];
     waterPrecomputeSwellFpWeights(waveFpPerpVec, waveFpParaVec, fpWCache);
-#ifdef WAVE_PARALLAX
+#if defined(WAVE_PARALLAX) && !defined(WATER_LOD_SIMPLIFIED)
     if (isHorizontal && !underwater) {
         // 近岸浅滩、极小掠角与远距大足迹平滑收束视差位移，波面法线仍保持完整幅值。
         float parallaxShore = smoothstep(0.0, WAVE_PARALLAX_SHORE_DEPTH, centerDeep);
         float parallaxFade = smoothstep(WAVE_PARALLAX_ANGLE_LOW, WAVE_PARALLAX_ANGLE_HIGH, abs(viewDirW.y))
                            * (1.0 - smoothstep(WAVE_PARALLAX_FP_LOW, WAVE_PARALLAX_FP_HIGH, waveFpPara))
                            * parallaxShore;
-        float parallaxHeight = WAVE_PARALLAX_HEIGHT * parallaxFade * clamp(waveAmp * WAVE_PARALLAX_AMP_SCALE, 0.0, 1.0);
+        float ampRaw = waveAmp * WAVE_PARALLAX_AMP_SCALE;
+        float ampNorm = ampRaw / (1.0 + ampRaw * 0.65);
+        float parallaxHeight = WAVE_PARALLAX_HEIGHT * parallaxFade * ampNorm;
         if (parallaxHeight > 1e-4) {
-            float negVy = max(-viewDirW.y, 1e-4);
-            vec2 gradH;
-            float h = waterWaveHeightGradAniso(worldPos.xz + macroWarp, packetEnv, fpWCache, gradH);
-            float residual = (1.0 - h) * parallaxHeight;
-            if (residual > 0.006) {
-                float denom = max(negVy + parallaxHeight * dot(gradH, viewDirW.xz), negVy * 0.85);
-                // 软限幅保留掠角下的峰谷差，避免波谷大片撞上同一位移上限。
-                float shift = residual / denom;
-                float tShift = shift * WAVE_PARALLAX_MAX_SHIFT * inversesqrt(
-                    shift * shift + WAVE_PARALLAX_MAX_SHIFT * WAVE_PARALLAX_MAX_SHIFT);
-                if (tShift > 0.0) {
-                    worldPos += tShift * viewDirW;
-                    float newDist = distWorld + tShift;
-                    viewPos *= newDist / max(distWorld, 1e-4);
-                    distWorld = newDist;
-                }
+            float tShift = waterWaveParallaxMarch(worldPos.xz + macroWarp, viewDirW, parallaxHeight,
+                                                  packetEnv, fpWCache);
+            if (tShift > 0.0) {
+                worldPos.xz += tShift * viewDirW.xz;
+                // 观察空间深度位移按中心水深限幅，防止浅滩波谷在立体视差下穿底导致水雾归零
+                float depthShift = min(tShift, centerDeep * 0.45);
+                worldPos.y += depthShift * viewDirW.y;
+                float newDist = distWorld + depthShift;
+                viewPos *= newDist / max(distWorld, 1e-4);
+                distWorld = newDist;
             }
         }
     }
@@ -179,6 +174,10 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
 #endif
 
     // 折射采样：以相对几何面的纯波扰动偏移背景快照，并按浅滩水深平滑衰减避免岸边硬切缝。
+    // 远景 LOD 水面（WATER_LOD_SIMPLIFIED）折射位移处于亚像素级，直接采样中心背景并省去二次深度守卫与寄存器占用。
+#ifdef WATER_LOD_SIMPLIFIED
+    vec3 candBgColor = textureLod(gaux1, gl_FragCoord.xy / viewSize, 0.0).rgb;
+#else
 #if defined(TAAU) || defined(SR_UPSCALE)
     vec2 regionMax = ceil(renderRegionSize()) - 1.5;
 #else
@@ -199,6 +198,7 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     vec2 candPx = doRefract ? clamp(gl_FragCoord.xy + offsetPx, vec2(0.5), regionMax) : gl_FragCoord.xy;
     float candBgDepth = doRefract ? texelFetch(depthtex1, ivec2(candPx), 0).r : centerBgDepth;
     vec3 candBgColor = textureLod(gaux1, candPx / viewSize, 0.0).rgb;
+#endif
 
     // 预计算不依赖折射水深的水体基色与散射光照，填满纹理访存延迟窗口。
 #ifdef WATER_FOG
@@ -227,20 +227,22 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     // 折射有效性守卫：直接在观察空间沿几何面法线判定背景侧向；仅在极少数拒收边缘像素回退采样中心背景。
     vec3 bgSampleRaw = candBgColor;
     float bgDist = centerBgDist;
+#ifndef WATER_LOD_SIMPLIFIED
     if (doRefract) {
         vec2 sampleFullUv = applyInverseJitter(candPx / viewSize, jitterUv);
-        vec3 bgViewPos = screenToViewCanonical(sampleFullUv, candBgDepth);
         bool bgValid = candBgDepth < 1.0;
+        vec3 bgViewPos = bgValid ? screenToViewCanonical(sampleFullUv, candBgDepth) : vec3(0.0);
 #ifdef LOD_ACTIVE
         bgValid = lodOpaqueBackgroundPosition(candPx, jitterUv, candBgDepth, bgViewPos);
 #endif
         float bgDirN = dot(bgViewPos - viewPos, faceNormalView);
         if (!bgValid || (underwater ? bgDirN >= 0.01 : bgDirN <= -0.01)) {
-            bgDist = length(bgViewPos);
+            bgDist = bgValid ? length(bgViewPos) : 1e6;
         } else {
             bgSampleRaw = textureLod(gaux1, gl_FragCoord.xy / viewSize, 0.0).rgb;
         }
     }
+#endif
 
     // 水上视角指数吸收、水体散射与逆光浪尖透光（SSS）（水下雾由 composite_fog 整屏结算）。
     float deep = max(bgDist - distWorld, 0.0);
