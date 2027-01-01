@@ -180,7 +180,8 @@ vec3 waterReflectedCelestialDisk(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWo
 }
 #endif
 
-// 反射天空回退（完整版）：合成 LUT 天空、云层天空盒与边界雾，按云遮挡叠加轻量化日/月盘并输出云透过率。
+// 反射天空回退（完整版）：直接单次采样完整上半球八面体天空盒（已合成天空 LUT + 夜空气辉 + 可选云层），
+// 同步完成地平线边界雾融接、地平线以下压暗与云遮挡轻量化日/月盘叠加。
 // celestialDiskScale 用于随波谱解析度柔化远水硬圆盘，与微表面能量守恒波光无缝衔接。
 vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWorld,
                                 vec3 horizon, bool skyLutValid,
@@ -199,58 +200,28 @@ vec3 waterSkyReflectionDetailed(vec3 reflDirW, vec3 sunDirWorld, vec3 moonDirWor
     }
 #endif
 
-    // 直接使用全屏缓冲尺寸倒数（colortex7 恒为全屏），免去片元 TXQ textureSize 查询
-    vec2 invAux4 = 1.0 / vec2(viewWidth, viewHeight);
-    vec2 lutOrigin = vec2(float(SKYVIEW_LUT_ORIGIN_X), 0.0) * invAux4;
-    vec2 lutHalfSize = vec2(float(SKYVIEW_LUT_W), float(SKYVIEW_LUT_H)) * invAux4;
-    vec4 moonRect = vec4(lutOrigin, lutHalfSize);
-    vec4 sunRect  = vec4(lutOrigin + vec2(0.0, lutHalfSize.y), lutHalfSize);
-
-    bool hasSun  = sunDirWorld.y  > SKY_LIGHT_MIN_HEIGHT;
-    bool hasMoon = moonDirWorld.y > SKY_LIGHT_MIN_HEIGHT;
-    float sunAzim  = (skyLutValid && hasSun)  ? skyViewLutAzimuthParam(reflDirW, sunDirWorld)  : 0.0;
-    float moonAzim = (skyLutValid && hasMoon) ? skyViewLutAzimuthParam(reflDirW, moonDirWorld) : 0.0;
-
-    // 将主天空与地平线边界雾合并为单次 LUT 采样（按 fogFactor 将天顶参数平滑拉向地平线 0.5），
-    // 云层同步按 (1 - fogFactor) 融出：掠视海面 gaux4 采样减半，静态 TEX 指令 7 -> 3。
-    float rawZenith = (fogFactor >= 0.999 && reflDirW.y >= -horizon.x)
-                    ? 0.5
-                    : skyViewLutZenithParam(reflDirW, horizon);
-    float fogY = fogElevation(reflDirW.y, horizon);
-    float fogZenith = fogY == reflDirW.y ? rawZenith
-                    : (fogY == -horizon.x ? 0.5 : skyViewLutZenithParam(vec3(0.0, fogY, 0.0), horizon));
-    float zenithParam = mix(rawZenith, fogZenith, fogFactor);
-    vec3 skyDir = vec3(reflDirW.x, mix(reflDirW.y, fogY, fogFactor), reflDirW.z);
-    if (skyLutValid && hasSun && fogFactor > 0.0) {
-        float fogSunAzim = boundaryFogSunAzimuthParam(vec3(reflDirW.x, fogY, reflDirW.z), sunDirWorld);
-        sunAzim = mix(sunAzim, fogSunAzim, fogFactor);
-    }
-
-#ifdef CLOUDS_2D
-    bool sampleCloud = skyLutValid && fogFactor < 0.999 && reflDirW.y > 0.0;
-    vec2 cloudUv = vec2(0.0);
-    if (sampleCloud) {
-        vec2 oct = encodeHemiOctahedralY(reflDirW);
-        cloudUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
-                       lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)))
-                * (float(SKYBOX_LUT_SIZE) * invAux4);
-    }
-#endif
-
-    // 紧邻并发发射天空 LUT 与云天空盒两路 gaux4 采样，利用下方 skyAirglow 隐藏双路延迟
-    vec3 sky = waterSampleSkyLutReuse(sunRect, moonRect, hasSun, hasMoon,
-                                      sunAzim, moonAzim, zenithParam, skyDir, sunDirWorld, skyLutValid);
+    vec3 sky;
     float cloudAlpha = 0.0;
-#ifdef CLOUDS_2D
-    vec4 cloud = sampleCloud ? textureLod(gaux4, cloudUv, 0.0) : vec4(0.0);
-#endif
-    sky += skyAirglow(skyDir.y, sunDirWorld.y);
-#ifdef CLOUDS_2D
-    if (sampleCloud) {
-        cloudAlpha = cloud.a;
-        sky = mix(sky, cloud.rgb, cloudAlpha * (1.0 - fogFactor));
+    if (skyLutValid) {
+        // 直接使用全屏缓冲尺寸倒数（colortex7 恒为全屏），免去片元 TXQ textureSize 查询；
+        // 按 (1 - fogFactor) 将采样仰角平滑拉向地平线（y=0 处天空盒云已融净为地平线雾色），单次采样完成天空+云+边界雾
+        vec2 invAux4 = 1.0 / vec2(viewWidth, viewHeight);
+        vec3 skyDir = vec3(reflDirW.x, max(reflDirW.y, 0.0) * (1.0 - fogFactor), reflDirW.z);
+        vec2 oct = encodeHemiOctahedralY(skyDir);
+        vec2 skyboxUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
+                             lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)))
+                      * (float(SKYBOX_LUT_SIZE) * invAux4);
+        vec4 skybox = textureLod(gaux4, skyboxUv, 0.0);
+        sky = max(skybox.rgb, vec3(0.0));
+        if (reflDirW.y < 0.0) {
+            float dipFade = smoothstep(0.0, SKY_BELOW_HORIZON_DEPTH, -reflDirW.y);
+            sky *= mix(1.0, SKY_BELOW_HORIZON_DARKEN, dipFade);
+        } else {
+            cloudAlpha = clamp(skybox.a, 0.0, 1.0);
+        }
+    } else {
+        sky = fallbackSkyColor(reflDirW, sunDirWorld) + skyAirglow(reflDirW.y, sunDirWorld.y);
     }
-#endif
 
     // 与主天空共用分项云遮挡：日盘随厚云快衰、散射日晕可穿透薄云，并回传月盘/波光通用遮挡门控。
     float diskVis;

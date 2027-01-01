@@ -33,16 +33,16 @@ flat VARYING vec3 vSkyMoonOpticalDepth;
 flat VARYING vec3 vSkySunAmbientField;
 flat VARYING vec3 vSkyMoonAmbientField;
 flat VARYING float vSkyLutValid;
-// 预烘焙供 gbuffers_water / gbuffers_entities 顶点直接读取的帧级直射与天体透射
+// 预烘焙供 gbuffers_water / gbuffers_entities 顶点直接读取的帧级直射、天体透射与纯大气天光
 flat VARYING vec3 vFrameDirectLight;
 flat VARYING vec4 vFrameSunDiskTrans;
 flat VARYING vec3 vFrameMoonDiskTrans;
+flat VARYING vec3 vPureSkyAmbient;
 #ifdef CLOUDS_2D
 // 云天空盒烘焙帧数据（与 fullscreen_vsh 保持同名同式）
 flat VARYING vec3 vLightDirection;
 flat VARYING vec3 vDirectIrradiance;
 flat VARYING vec3 vCloudTransmittance;
-flat VARYING vec3 vSkyAmbient;
 #endif
 #endif
 
@@ -85,13 +85,15 @@ void main() {
         outMisc = vec4(0.0);
     }
 #ifndef DIM_NO_ATMOSPHERE
-    else if (pixel.x == AMBIENT_UP_TEXEL.x
-          && pixel.y >= AMBIENT_UP_TEXEL.y
-          && pixel.y <= AMBIENT_ANTI_TEXEL.y) {
-        // 天空盒半球环境光预烘焙（3 槽合并单分支，让同 warp 3 线程锁步并行执行 25 方向积分）
-        outMisc = skyboxAmbientBakeTexel(pixel.y - AMBIENT_UP_TEXEL.y,
-                                         vSkySunDirection, vSkyMoonDirection,
-                                         vSkyHorizon, vSkyLutValid > 0.5);
+    else if (pixel.x == AMBIENT_SH0_TEXEL.x
+          && pixel.y >= AMBIENT_SH0_TEXEL.y
+          && pixel.y <= AMBIENT_SHZ_TEXEL.y) {
+        // 完整上半球八面体天空盒 25 方向 L1 球谐预烘焙（4 槽合并单分支，同 warp 锁步并行）
+        outMisc = skyboxAmbientBakeTexel(pixel.y - AMBIENT_SH0_TEXEL.y,
+                                         vSkySunDirection, vSkyLutValid > 0.5);
+    } else if (pixel == AMBIENT_PURE_TEXEL) {
+        // 预烘焙纯大气天光（不含云，供主天空云层单次读取免 8-tap LUT 采样）
+        outMisc = vec4(vPureSkyAmbient, SKYVIEW_LUT_VALID_MARKER);
     } else if (pixel == FRAME_DIRECT_LIGHT_TEXEL) {
         // 预烘焙帧级直射光（供 gbuffers_water / gbuffers_entities 顶点免 Chapman erfcx 读取）
         outMisc = vec4(vFrameDirectLight, SKYVIEW_LUT_VALID_MARKER);
@@ -119,17 +121,22 @@ void main() {
         }
         outMisc = vec4(skyColor, SKYVIEW_LUT_VALID_MARKER);
     }
-#ifdef CLOUDS_2D
     else if (pixel.x < SKYBOX_LUT_SIZE && pixel.y < SKYBOX_LUT_SIZE) {
-        // 上半球云层天空盒（[0,180)^2 八面体，快路径无抖动），100% 有效上半球纹素供水面反射与天光积分
+        // 完整上半球天空盒（[0,180)^2 八面体，关闭 CLOUDS_2D 时也正常烘焙纯天空）：
+        // rgb = 天空 LUT + 夜空气辉（开启云时已合成云层），a = 云不透明度（供水面镜中日月盘遮挡）
         vec3 skyboxDir = cloudSkyboxDir(pixel);
         vec3 skyboxBase = getSkyColorWorld(skyboxDir, vSkySunDirection, vSkyMoonDirection,
                                            vSkyHorizon, vSkyLutValid > 0.5);
-        outMisc = getPlanarCloudsWorld(skyboxDir, vSkySunDirection, vLightDirection,
-                                       vDirectIrradiance, vCloudTransmittance, vSkyAmbient,
-                                       skyboxBase, vec4(0.0), false);
-    }
+#ifdef CLOUDS_2D
+        vec4 cloud = getPlanarCloudsWorld(skyboxDir, vSkySunDirection, vLightDirection,
+                                          vDirectIrradiance, vCloudTransmittance, vPureSkyAmbient,
+                                          skyboxBase, vec4(0.0), false);
+        float cloudAlpha = clamp(cloud.a, 0.0, 1.0);
+        outMisc = vec4(mix(skyboxBase, max(cloud.rgb, vec3(0.0)), cloudAlpha), cloudAlpha);
+#else
+        outMisc = vec4(skyboxBase, 0.0);
 #endif
+    }
 #if defined(AERIAL_PERSPECTIVE) && !defined(FOG_UNIFIED_COLOR)
     else if (pixel.x >= AERIAL_LUT_ORIGIN_X && pixel.x < AERIAL_LUT_ORIGIN_X + AERIAL_LUT_W
           && pixel.y < AERIAL_LUT_H * AERIAL_LUT_SLICES) {
@@ -184,7 +191,7 @@ void main() {
         : vec3(0.0);
 
     float cloudSkyLutValid;
-    vec3 cloudSkyAmbient = skyAmbientPureColor(cloudSkyLutValid);
+    vPureSkyAmbient = skyAmbientPureColor(cloudSkyLutValid);
     vSkyLutValid = cloudSkyLutValid;
 
     // 复用已求出的日/月大气光学深度预烘焙帧级透射槽，免几何顶点重复算 Chapman erfcx
@@ -201,7 +208,6 @@ void main() {
     vLightDirection = frameLightDir;
     vDirectIrradiance = frameDirectIrr;
     vCloudTransmittance = cloudDirectTransmittance(vLightDirection, vSkySunDirection);
-    vSkyAmbient = cloudSkyAmbient;
 #endif
 #endif
 #else

@@ -44,11 +44,11 @@ void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti
 
         vec3 pZen  = max(skySunProbe.rgb, vec3(0.0)) + max(skyMoonProbe.rgb, vec3(0.0));
         vec3 pSun  = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  SKYVIEW_LUT_H + ySun),  0).rgb, vec3(0.0))
-                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, yAnti),                 0).rgb, vec3(0.0));
+                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, ySun),                  0).rgb, vec3(0.0));
         vec3 pSide = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSide, SKYVIEW_LUT_H + ySide), 0).rgb, vec3(0.0))
                    + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSide, ySide),                 0).rgb, vec3(0.0));
         vec3 pAnti = max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xAnti, SKYVIEW_LUT_H + yAnti), 0).rgb, vec3(0.0))
-                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  ySun),                  0).rgb, vec3(0.0));
+                   + max(texelFetch(gaux4, ivec2(SKYVIEW_LUT_ORIGIN_X + xSun,  yAnti),                 0).rgb, vec3(0.0));
 
         // 同步 sky.glsl 的夜空大气气辉，保证无月黑夜露天环境光与夜空一致
         if (sunHeight < SKY_AIRGLOW_SUN_MAX) {
@@ -86,7 +86,7 @@ void skyAmbientPureDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti
 #endif
 }
 
-// 返回纯大气半球均值天光（不含云，供主天空云与云天空盒共用，杜绝云环境光自反馈）
+// 返回纯大气半球均值天光（不含云，供 composite14 烘焙端与首帧回退用）
 vec3 skyAmbientPureColor(out float lutValid) {
     vec3 skyUp;
     vec3 skySun;
@@ -95,39 +95,86 @@ vec3 skyAmbientPureColor(out float lutValid) {
     return skyUp;
 }
 
-// 场景方向性天空盒环境光：优先读取 colortex7 gutter 预烘焙的完整天空盒（大气 + 气辉 + 云）25 方向半球积分，
-// 降低全场景顶点读取开销；首帧未就绪时回退至纯大气 LUT 采样
-void skyAmbientDirectional(out vec3 skyUp, out vec3 skySun, out vec3 skyAnti, out float lutValid) {
+// 优先单次读取 colortex7 gutter 预烘焙纯大气天光（不含云，防云环境光自反馈），未就绪时回退 4 点 LUT 采样
+vec3 skyAmbientPureCached(out float lutValid) {
 #if defined(END) || defined(NETHER)
-    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
+    return skyAmbientPureColor(lutValid);
 #else
-    vec4 bakedUp   = texelFetch(gaux4, AMBIENT_UP_TEXEL,   0);
-    vec4 bakedSun  = texelFetch(gaux4, AMBIENT_SUN_TEXEL,  0);
-    vec4 bakedAnti = texelFetch(gaux4, AMBIENT_ANTI_TEXEL, 0);
-    bool bakedValid = frameCounter > 1
-                   && isSkyLutTexelValid(bakedUp)
-                   && isSkyLutTexelValid(bakedSun)
-                   && isSkyLutTexelValid(bakedAnti);
-    if (bakedValid) {
+    vec4 bakedPure = texelFetch(gaux4, AMBIENT_PURE_TEXEL, 0);
+    if (frameCounter > 1 && isSkyLutTexelValid(bakedPure)) {
         lutValid = 1.0;
-        skyUp   = max(bakedUp.rgb,   vec3(0.0));
-        skySun  = max(bakedSun.rgb,  vec3(0.0));
-        skyAnti = max(bakedAnti.rgb, vec3(0.0));
-        return;
+        return max(bakedPure.rgb, vec3(0.0));
     }
-    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
+    return skyAmbientPureColor(lutValid);
 #endif
 }
 
-// 返回场景半球均值天空盒环境光（单次 texelFetch 读取 gutter 预烘焙槽位，未就绪时回退纯大气天光）
+// 场景世界坐标 L1 球谐天空盒环境光：优先读取 colortex7 gutter 预烘焙的 4 槽 SH（大气 + 气辉 + 云），
+// 仅对 sh0 钳非负，shX/shY/shZ 保留完整符号；首帧未就绪时由纯大气方向天光无损折算为等效 L1 SH
+void skyAmbientSH(out vec3 sh0, out vec3 shX, out vec3 shY, out vec3 shZ, out float lutValid) {
+#ifdef END
+    lutValid = 1.0;
+    sh0 = END_SKY_AMBIENT * 0.71;
+    shY = END_SKY_AMBIENT * 0.29;
+    shX = vec3(0.0);
+    shZ = vec3(0.0);
+#elif defined(NETHER)
+    lutValid = 1.0;
+    vec3 netherAmb = PI * DIMENSION_SKY_COLOR;
+    sh0 = netherAmb * 0.71;
+    shY = netherAmb * 0.29;
+    shX = vec3(0.0);
+    shZ = vec3(0.0);
+#else
+    vec4 baked0 = texelFetch(gaux4, AMBIENT_SH0_TEXEL, 0);
+    vec4 bakedX = texelFetch(gaux4, AMBIENT_SHX_TEXEL, 0);
+    vec4 bakedY = texelFetch(gaux4, AMBIENT_SHY_TEXEL, 0);
+    vec4 bakedZ = texelFetch(gaux4, AMBIENT_SHZ_TEXEL, 0);
+    bool bakedValid = frameCounter > 2
+                   && isSkyLutTexelValid(baked0)
+                   && isSkyLutTexelValid(bakedX)
+                   && isSkyLutTexelValid(bakedY)
+                   && isSkyLutTexelValid(bakedZ);
+    if (bakedValid) {
+        lutValid = 1.0;
+        sh0 = max(baked0.rgb, vec3(0.0));
+        shX = bakedX.rgb;
+        shY = bakedY.rgb;
+        shZ = bakedZ.rgb;
+        return;
+    }
+    vec3 skyUp;
+    vec3 skySun;
+    vec3 skyAnti;
+    skyAmbientPureDirectional(skyUp, skySun, skyAnti, lutValid);
+    vec3 sideMid  = 0.5 * (skySun + skyAnti);
+    vec3 sideDiff = 0.5 * (skySun - skyAnti);
+    vec2 sunHoriz = viewToWorldDirection(sunPosition).xz;
+    float sunHorizLen = length(sunHoriz);
+    sunHoriz = sunHorizLen > 1e-4 ? (sunHoriz / sunHorizLen) : vec2(1.0, 0.0);
+    sh0 = sideMid;
+    shY = skyUp - sideMid;
+    shX = sideDiff * sunHoriz.x;
+    shZ = sideDiff * sunHoriz.y;
+#endif
+}
+
+// 由世界空间单位法线求值 L1 球谐漫反射天光（3 次 FMA，C^∞ 平滑且有非负下限防强霞振铃）
+vec3 evalSkyAmbientSH(vec3 sh0, vec3 shX, vec3 shY, vec3 shZ, vec3 normalWorld) {
+    return max(sh0 + shX * normalWorld.x + shY * normalWorld.y + shZ * normalWorld.z,
+               sh0 * 0.15);
+}
+
+// 返回场景水平朝上面天空盒环境光（读取 gutter 预烘焙 sh0 + shY，未就绪时回退纯大气天光）
 vec3 skyAmbientColor(out float lutValid) {
 #if defined(END) || defined(NETHER)
     return skyAmbientPureColor(lutValid);
 #else
-    vec4 bakedUp = texelFetch(gaux4, AMBIENT_UP_TEXEL, 0);
-    if (frameCounter > 1 && isSkyLutTexelValid(bakedUp)) {
+    vec4 baked0 = texelFetch(gaux4, AMBIENT_SH0_TEXEL, 0);
+    vec4 bakedY = texelFetch(gaux4, AMBIENT_SHY_TEXEL, 0);
+    if (frameCounter > 2 && isSkyLutTexelValid(baked0) && isSkyLutTexelValid(bakedY)) {
         lutValid = 1.0;
-        return max(bakedUp.rgb, vec3(0.0));
+        return max(baked0.rgb + bakedY.rgb, vec3(0.0));
     }
     return skyAmbientPureColor(lutValid);
 #endif
@@ -230,12 +277,14 @@ vec4 forwardWeatherShade(vec4 srgbColor, vec2 lm, vec3 skyAmbient) {
 }
 #endif
 
-// shadowtex1 单 tap 硬件 PCF 阴影可见性（供水面与前向实体共用，出屏返回 1）
+// shadowtex1 单 tap 阴影可见性（shadowtex1 存原始深度供 RSM，点采样显式比较免双线性深边界伪影；供水面与前向实体共用，出屏返回 1）
 float shadowTex1HardVisibility(vec3 shadowOrigin) {
     float distortFactor;
     vec3 shadowPos = relativeWorldToShadowScreen(shadowOrigin, distortFactor);
     if (any(notEqual(clamp(shadowPos.xy, 0.0, 1.0), shadowPos.xy))) return 1.0;
-    return textureLod(shadowtex1, vec3(shadowPos.xy, shadowPos.z - SHADOW_BIAS_DEPTH), 0.0);
+    ivec2 maxShadowTexel = ivec2(shadowMapResolution - 1);
+    ivec2 texel = clamp(ivec2(shadowPos.xy * float(shadowMapResolution)), ivec2(0), maxShadowTexel);
+    return step(shadowPos.z - SHADOW_BIAS_DEPTH, texelFetch(shadowtex1, texel, 0).r);
 }
 
 // 前向实体光照（直射 + 单 tap 阴影 + 半球天光 + 方块光）；无天光维度直射编译剔除

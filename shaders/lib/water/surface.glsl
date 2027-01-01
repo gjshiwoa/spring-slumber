@@ -401,10 +401,10 @@ vec3 shadeWaterSurface(vec3 viewPos, vec3 waterColorSrgb, vec2 lm,
     }
     color = mix(color, reflColor, fresnel);
 
-    // 全路径能量守恒微表面波光（开阔水域与 SSR 命中侧无缝衔接，按云遮挡与解析度权重互补）。
-    if (!underwater) {
+    // 开阔天空反射路径的能量守恒微表面波光：SSR 命中物体时随 (1 - ssrConfidence) 平滑隐去，避免太阳波光穿透山体/建筑倒影。
+    if (!underwater && ssrConfidence < 1.0) {
         float glintOpenWeight = (1.0 - skyDiskResolve * 0.75) * skyCelestialVis;
-        float glintPathWeight = mix(glintOpenWeight, 1.0, ssrConfidence);
+        float glintPathWeight = glintOpenWeight * (1.0 - ssrConfidence);
         float lmGate = remapSaturate(lm.y, 0.5, 1.0, 0.0, 1.0);
         float glintGate = glintPathWeight * lmGate * fresnel * WATER_GLINT_BRIGHTNESS;
         if (glintGate > 1e-4) {

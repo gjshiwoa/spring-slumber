@@ -9,7 +9,9 @@ uniform sampler2D normals;  // labPBR 切线空间法线贴图（不翻 Y）
 uniform sampler2D specular; // labPBR 高光贴图（r=光滑度, g=F0, b=孔隙/SSS, a=自发光）
 
 // ---- 渲染缓冲（gbuffers 阶段仅可经 gaux1~4 采样 colortex4~7）----
-uniform sampler2D colortex1; // Bloom 金字塔图集 + 右侧云形状场槽位
+uniform sampler2D colortex0; // GI+AO 跨帧历史 + REBLUR 递归输出（rgb=RSM反弹, a=GTAO）
+uniform sampler2D colortex1; // Bloom 金字塔图集 + 云形状场
+uniform sampler2D colortex2; // GI+AO 重投影元数据（r=线性深度, gb=世界八面体法线, a=historyLen）
 #ifdef CAUSTICS_3D_ON_COLORTEX3
 uniform sampler3D colortex3; // deferred 阶段只读绑定为 3D 水焦散纹理（不改动 TAA 历史显存）
 #define CAUSTICS_3D_SAMPLER colortex3
@@ -27,7 +29,7 @@ uniform sampler3D colortex5; // composite 阶段只读绑定为 3D 水焦散纹�
 #else
 uniform sampler2D colortex5; // gbuffer（八面体观察空间法线 + 原始 lmcoord）
 #endif
-uniform sampler2D colortex6; // 线性 HDR 主颜色缓冲
+uniform sampler2D colortex6; // 线性 HDR 主颜色缓冲（deferred1 阶段临时承载半分辨率 GI+AO）
 
 uniform sampler2D gaux1; // = colortex4（gbuffers 阶段别名）
 uniform sampler2D gaux2; // = colortex5
@@ -80,8 +82,9 @@ uniform mat4 shadowModelView;
 uniform mat4 shadowProjection;
 uniform mat4 shadowModelViewInverse;
 uniform sampler2DShadow shadowtex0; // 全几何阴影深度（开启硬件 PCF）
-uniform sampler2DShadow shadowtex1; // 仅不透明阴影深度（开启硬件 PCF）
-uniform sampler2D shadowcolor0;     // 透射色 / 水焦散（a 通道含水标记）
+uniform sampler2D       shadowtex1; // 仅不透明阴影原始深度（供 RSM 重建坐标与半透明比较）
+uniform sampler2D       shadowcolor0; // 不透明 albedo+天光掩码（RSM）/ 透射色 / 水焦散打包深度
+uniform sampler2D       shadowcolor1; // RSM VPL 迎光半球法线 xy（RG8；水面/半透明/零天光写 0）
 
 // ---- Voxy 远景 LOD ----
 #ifdef VOXY

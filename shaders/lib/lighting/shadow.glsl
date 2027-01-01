@@ -21,7 +21,7 @@ void shadowAccumTranslucent(vec4 transmit, float transWeight, float shadowZ, flo
 
 // 6-tap 解耦批处理 PCF：单份实现供 6/12-tap 循环复用，避免 3 倍内联膨胀与寄存器暴涨；
 // 并发发射 6 次 shadowtex0 硬件比较，全亮批零接触 shadowtex1/shadowcolor0；
-// 各遮挡点独立比较不透明深度，避免实心遮挡掩盖同批水面或彩玻的透射。
+// 各遮挡点按 6-way 全并发比较不透明深度并预取 shadowcolor0，避免低 Occupancy 下拆批引入串行 LGSB 停顿。
 void shadowPcfBatch6(vec2 centerUv, float shadowZ, mat2 scaledRot, float metersPerShadowZ, int offsetBase,
                      inout vec3 airGlassVisSum, inout float waterVisSum, inout float waterDistSum) {
     vec2 uv0 = centerUv + scaledRot * SHADOW_PCF_OFFSETS[offsetBase];
@@ -42,12 +42,22 @@ void shadowPcfBatch6(vec2 centerUv, float shadowZ, mat2 scaledRot, float metersP
     airGlassVisSum += vec3(vSum);
     if (vSum >= 6.0) return;
 
-    float o0 = v0 < 1.0 ? textureLod(shadowtex1, vec3(uv0, shadowZ), 0.0) : 1.0;
-    float o1 = v1 < 1.0 ? textureLod(shadowtex1, vec3(uv1, shadowZ), 0.0) : 1.0;
-    float o2 = v2 < 1.0 ? textureLod(shadowtex1, vec3(uv2, shadowZ), 0.0) : 1.0;
-    float o3 = v3 < 1.0 ? textureLod(shadowtex1, vec3(uv3, shadowZ), 0.0) : 1.0;
-    float o4 = v4 < 1.0 ? textureLod(shadowtex1, vec3(uv4, shadowZ), 0.0) : 1.0;
-    float o5 = v5 < 1.0 ? textureLod(shadowtex1, vec3(uv5, shadowZ), 0.0) : 1.0;
+    float shadowResF = float(shadowMapResolution);
+    ivec2 maxShadowTexel = ivec2(shadowMapResolution - 1);
+    ivec2 tx0 = clamp(ivec2(uv0 * shadowResF), ivec2(0), maxShadowTexel);
+    ivec2 tx1 = clamp(ivec2(uv1 * shadowResF), ivec2(0), maxShadowTexel);
+    ivec2 tx2 = clamp(ivec2(uv2 * shadowResF), ivec2(0), maxShadowTexel);
+    ivec2 tx3 = clamp(ivec2(uv3 * shadowResF), ivec2(0), maxShadowTexel);
+    ivec2 tx4 = clamp(ivec2(uv4 * shadowResF), ivec2(0), maxShadowTexel);
+    ivec2 tx5 = clamp(ivec2(uv5 * shadowResF), ivec2(0), maxShadowTexel);
+
+    // shadowtex1 保持原始深度（供 RSM 使用），此处 6-way 并发显式比较不透明遮挡
+    float o0 = v0 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx0, 0).r) : 1.0;
+    float o1 = v1 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx1, 0).r) : 1.0;
+    float o2 = v2 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx2, 0).r) : 1.0;
+    float o3 = v3 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx3, 0).r) : 1.0;
+    float o4 = v4 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx4, 0).r) : 1.0;
+    float o5 = v5 < 1.0 ? step(shadowZ, texelFetch(shadowtex1, tx5, 0).r) : 1.0;
 
     float w0 = max(o0 - v0, 0.0);
     float w1 = max(o1 - v1, 0.0);
@@ -58,14 +68,12 @@ void shadowPcfBatch6(vec2 centerUv, float shadowZ, mat2 scaledRot, float metersP
     if (max(max(w0, w1), max(max(w2, w3), max(w4, w5))) <= 1e-4) return;
 
     // 并发发射全部半透明 tap 的 shadowcolor0 读取，将河床/彩玻 6 次串行停顿折叠为 1 次延迟
-    float shadowResF = float(shadowMapResolution);
-    ivec2 maxShadowTexel = ivec2(shadowMapResolution - 1);
-    vec4 t0 = w0 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv0 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
-    vec4 t1 = w1 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv1 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
-    vec4 t2 = w2 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv2 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
-    vec4 t3 = w3 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv3 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
-    vec4 t4 = w4 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv4 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
-    vec4 t5 = w5 > 1e-4 ? texelFetch(shadowcolor0, clamp(ivec2(uv5 * shadowResF), ivec2(0), maxShadowTexel), 0) : vec4(0.0);
+    vec4 t0 = w0 > 1e-4 ? texelFetch(shadowcolor0, tx0, 0) : vec4(0.0);
+    vec4 t1 = w1 > 1e-4 ? texelFetch(shadowcolor0, tx1, 0) : vec4(0.0);
+    vec4 t2 = w2 > 1e-4 ? texelFetch(shadowcolor0, tx2, 0) : vec4(0.0);
+    vec4 t3 = w3 > 1e-4 ? texelFetch(shadowcolor0, tx3, 0) : vec4(0.0);
+    vec4 t4 = w4 > 1e-4 ? texelFetch(shadowcolor0, tx4, 0) : vec4(0.0);
+    vec4 t5 = w5 > 1e-4 ? texelFetch(shadowcolor0, tx5, 0) : vec4(0.0);
 
     if (w0 > 1e-4) shadowAccumTranslucent(t0, w0, shadowZ, metersPerShadowZ, airGlassVisSum, waterVisSum, waterDistSum);
     if (w1 > 1e-4) shadowAccumTranslucent(t1, w1, shadowZ, metersPerShadowZ, airGlassVisSum, waterVisSum, waterDistSum);
@@ -214,46 +222,43 @@ bool ssShadowCandidateHitDh(float depth, float dhDepth, float rayWinZ, float ray
 }
 #endif
 
-// 屏幕空间追踪阴影（沿主光源方向世界空间 ray march，对 depthtex1 做窗口深度快筛与厚度窗命中判定）
-// 兼顾近景接触影与超 shadowDistance 远景接管；命中按步序软化避免 TAA 历史抖动
-float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld,
+// 屏幕空间追踪阴影（沿主光源方向世界空间渐进 ray march，对 depthtex1 与远景 LOD 深度做窗口深度快筛与厚度窗命中判定）
+// 兼顾近景接触影与超 effShadowDist 远景接管：二次渐进步进让首步紧贴 1 格台阶，末步保持长程覆盖。
+float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld, float ndl,
                                   vec3 lightDirView, vec2 jitterUv, float dither) {
-    // 近场沿用锚点曲线，远场线性增长步长与厚度窗、平方根增长起点偏移
+    // 近中场按有效阴影距离从短接触影平滑过渡到接管长度；超出 effShadowDist 后按恒定斜率缓增，避免低 shadowDistance 放大 LOD 步长
     const float DIST_ANCHOR = 5.0;
-    float distanceRamp = max(distWorld - DIST_ANCHOR, 0.0) / max(shadowDistance - DIST_ANCHOR, 1.0);
-    float distanceRatio = distWorld / shadowDistance;
-    float rayLength = mix(SHADOW_SS_LENGTH_NEAR, SHADOW_SS_LENGTH_FAR, distanceRamp);
-    float biasRamp = distanceRamp > 1.0 ? sqrt(distanceRamp) : distanceRamp;
+    float effShadowDist = effectiveShadowDistance();
+    float nearRamp = clamp((distWorld - DIST_ANCHOR) / max(effShadowDist - DIST_ANCHOR, 1.0), 0.0, 1.0);
+    float farExtraDist = max(distWorld - effShadowDist, 0.0);
+    float rayLength = mix(SHADOW_SS_LENGTH_NEAR, SHADOW_SS_LENGTH_FAR, nearRamp)
+                    + farExtraDist * SHADOW_SS_LOD_LENGTH_SLOPE;
+    float biasRamp = distWorld > effShadowDist ? sqrt(distWorld / max(effShadowDist, 1.0)) : nearRamp;
     float startBias = mix(SHADOW_SS_START_BIAS_NEAR, SHADOW_SS_START_BIAS_FAR, biasRamp);
     // D24 深度量化误差保护（仅估计原版投影深度，避免误外推到独立投影的 LOD 远景）
     float nativeViewDepth = min(abs(viewPos.z), far);
     float depthBias = SHADOW_SS_DEPTH_BIAS_ULPS * nativeViewDepth * nativeViewDepth /
                       (8388608.0 * max(abs(gbufferProjection[3].z), 1e-6));
     startBias = max(startBias, min(depthBias, SHADOW_SS_START_BIAS_FAR));
-    float drClamped = min(distanceRatio, 1.0);
-    float dr2 = drClamped * drClamped;
-    float thickness = remapSaturate(dr2 * dr2,
-                                    DIST_ANCHOR / shadowDistance, 1.0,
-                                    SHADOW_SS_THICKNESS_NEAR, SHADOW_SS_THICKNESS_FAR)
-                      * max(distanceRatio, 1.0);
+    float thickness = max(
+        mix(SHADOW_SS_THICKNESS_NEAR, SHADOW_SS_THICKNESS_FAR, nearRamp * nearRamp),
+        rayLength * SHADOW_SS_THICKNESS_RAY_RATIO
+    ) * max(rayLength / SHADOW_SS_LENGTH_FAR, 1.0);
 
-    vec3 origin = viewPos + (lightDirView + normalView) * startBias;
+    // 共用起点偏移，背光面省略反向法线，避免射线起点进入表面。
+    vec3 origin = viewPos + (lightDirView + (ndl > 0.0 ? normalView : vec3(0.0))) * startBias;
 
-    // 近中距（主阴影贴图高密覆盖、仅需短接触影）走单批 4 步；LOD 下按有效阴影距离保护低视距远景保持 8 步
-    float effShadowDist = effectiveShadowDistance();
-    int ssSteps = distWorld < 0.5 * effShadowDist ? 4 : SHADOW_SS_STEPS;
-    int contactSteps = ssSteps == 4 ? 1 : SHADOW_SS_CONTACT_STEPS;
-    float invSteps = 1.0 / float(ssSteps);
-    float stepLen = rayLength * invSteps;
-    vec3 stepVec = lightDirView * stepLen;
+    // 近景 1 批 × 4 步接触影封缝，中远景 2 批 × 4 步接管实体与远景 LOD 影（命中首批即早退）
+    const float invSteps = 1.0 / float(SHADOW_SS_STEPS);
+    vec3 rayVec = lightDirView * rayLength;
 
-    // 对称透视投影直算端点与步进齐次坐标（与 screenToViewCanonical 同源，省 2 次 mat4 乘法）
+    // 对称透视投影直算端点与全射线齐次偏移（与 screenToViewCanonical 同源，省 2 次 mat4 乘法）
     float projX = gbufferProjection[0].x;
     float projY = gbufferProjection[1].y;
     float projC = gbufferProjection[2].z;
     float projD = gbufferProjection[3].z;
     vec4 clipOrigin = vec4(origin.x * projX, origin.y * projY, origin.z * projC + projD, -origin.z);
-    vec4 clipStep   = vec4(stepVec.x * projX, stepVec.y * projY, stepVec.z * projC, -stepVec.z);
+    vec4 clipRay    = vec4(rayVec.x * projX, rayVec.y * projY, rayVec.z * projC, -rayVec.z);
 
     // 复用顶点传入的 vJitter 折叠 NDC -> buffer UV 仿射变换
 #if defined(TAAU) || defined(SR_UPSCALE)
@@ -265,12 +270,13 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
     vec2 bufOffset = halfScale + jitterUv;
     vec2 bufferSize = vec2(viewWidth, viewHeight);
     ivec2 maxPixel = ivec2(bufferSize) - 1;
+    ivec2 originPixel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), maxPixel);
 
-    vec4 clip = clipOrigin + dither * clipStep;
     // 沿视线方向折算 viewZ 厚度窗（等价 3D 径向厚度），免去循环内 3D 反投影
     float zThickness = thickness * (abs(viewPos.z) / max(distWorld, 1e-4));
-    float rayViewZ = origin.z + dither * stepVec.z;
-    float stepViewZ = stepVec.z;
+    float originViewZ = origin.z;
+    float rayViewZSpan = rayVec.z;
+    const float linWeight = 1.0 - SHADOW_SS_STEP_QUAD_WEIGHT;
 
 #ifdef VOXY
     VoxyDepthZParams vxParams;
@@ -279,13 +285,26 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
     float dhProjC = dhProjection[2].z;
     float negDhProjD = -dhProjection[3].z;
 #endif
-    // 全模式统一 4-way 批量预取（1~2 批 × 4 步）：最大化 depthtex1 与 LOD 深度并发访存，隐藏 L2 延迟
-    for (int i = 0; i < ssSteps; i += 4) {
-        vec4 c0 = clip;
-        vec4 c1 = c0 + clipStep;
-        vec4 c2 = c1 + clipStep;
-        vec4 c3 = c2 + clipStep;
-        clip = c3 + clipStep;
+    // 近景（实体阴影贴图覆盖区内）仅跑 1 批 × 4 步接触影封缝，超距后再跑满 2 批 × 4 步接管实体影与远景 LOD 影；
+    // 保持 4-way 并发预取最大化低 Occupancy 下的内存级并行度（MLP），近景直接减半 depthtex1 往返次数
+    int activeSteps = distWorld < effShadowDist * entityShadowDistanceMul
+                    ? SHADOW_SS_CONTACT_STEPS : SHADOW_SS_STEPS;
+    for (int i = 0; i < SHADOW_SS_STEPS; i += 4) {
+        if (i >= activeSteps) break;
+        float u0 = (float(i) + dither) * invSteps;
+        float u1 = u0 + invSteps;
+        float u2 = u1 + invSteps;
+        float u3 = u2 + invSteps;
+
+        float t0 = u0 * (linWeight + SHADOW_SS_STEP_QUAD_WEIGHT * u0);
+        float t1 = u1 * (linWeight + SHADOW_SS_STEP_QUAD_WEIGHT * u1);
+        float t2 = u2 * (linWeight + SHADOW_SS_STEP_QUAD_WEIGHT * u2);
+        float t3 = u3 * (linWeight + SHADOW_SS_STEP_QUAD_WEIGHT * u3);
+
+        vec4 c0 = clipOrigin + clipRay * t0;
+        vec4 c1 = clipOrigin + clipRay * t1;
+        vec4 c2 = clipOrigin + clipRay * t2;
+        vec4 c3 = clipOrigin + clipRay * t3;
 
         if (c0.w <= 0.0) break;
         float iw0 = 1.0 / c0.w;
@@ -312,6 +331,12 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
         ivec2 px2 = v2 ? clamp(ivec2(uv2 * bufferSize), ivec2(0), maxPixel) : px0;
         ivec2 px3 = v3 ? clamp(ivec2(uv3 * bufferSize), ivec2(0), maxPixel) : px0;
 
+        // 跳过仍停留在起点同像素的样本，防止渐进近步在平地/逆光处误自遮挡
+        bool h0 = px0 != originPixel;
+        bool h1 = v1 && px1 != originPixel;
+        bool h2 = v2 && px2 != originPixel;
+        bool h3 = v3 && px3 != originPixel;
+
         float d0 = texelFetch(depthtex1, px0, 0).r;
         float d1 = texelFetch(depthtex1, px1, 0).r;
         float d2 = texelFetch(depthtex1, px2, 0).r;
@@ -322,62 +347,65 @@ float screenSpaceShadowVisibility(vec3 viewPos, vec3 normalView, float distWorld
         ivec2 vpx1 = min(px1, vxParams.maxPixel);
         ivec2 vpx2 = min(px2, vxParams.maxPixel);
         ivec2 vpx3 = min(px3, vxParams.maxPixel);
-        float vx0 = d0 >= TAA_HAND_DEPTH ? texelFetch(vxDepthTexOpaque, vpx0, 0).r : 1.0;
-        float vx1 = (v1 && d1 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx1, 0).r : 1.0;
-        float vx2 = (v2 && d2 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
-        float vx3 = (v3 && d3 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx3, 0).r : 1.0;
+        float vx0 = (h0 && d0 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx0, 0).r : 1.0;
+        float vx1 = (h1 && d1 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx1, 0).r : 1.0;
+        float vx2 = (h2 && d2 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
+        float vx3 = (h3 && d3 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx3, 0).r : 1.0;
 
-        if (ssShadowCandidateHitVoxy(d0, vx0, vpx0, c0.z * iw0 * 0.5 + 0.5, rayViewZ,
-                                     projC, projD, vxParams, zThickness))
-            return max(float(i - contactSteps), 0.0) * invSteps;
+        if (h0 && ssShadowCandidateHitVoxy(d0, vx0, vpx0, c0.z * iw0 * 0.5 + 0.5, originViewZ + rayViewZSpan * t0,
+                                           projC, projD, vxParams, zThickness))
+            return max(float(i - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v1) break;
-        if (ssShadowCandidateHitVoxy(d1, vx1, vpx1, c1.z * iw1 * 0.5 + 0.5, rayViewZ + stepViewZ,
-                                     projC, projD, vxParams, zThickness))
-            return max(float(i + 1 - contactSteps), 0.0) * invSteps;
+        if (h1 && ssShadowCandidateHitVoxy(d1, vx1, vpx1, c1.z * iw1 * 0.5 + 0.5, originViewZ + rayViewZSpan * t1,
+                                           projC, projD, vxParams, zThickness))
+            return max(float(i + 1 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v2) break;
-        if (ssShadowCandidateHitVoxy(d2, vx2, vpx2, c2.z * iw2 * 0.5 + 0.5, rayViewZ + stepViewZ * 2.0,
-                                     projC, projD, vxParams, zThickness))
-            return max(float(i + 2 - contactSteps), 0.0) * invSteps;
+        if (h2 && ssShadowCandidateHitVoxy(d2, vx2, vpx2, c2.z * iw2 * 0.5 + 0.5, originViewZ + rayViewZSpan * t2,
+                                           projC, projD, vxParams, zThickness))
+            return max(float(i + 2 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v3) break;
-        if (ssShadowCandidateHitVoxy(d3, vx3, vpx3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0,
-                                     projC, projD, vxParams, zThickness))
-            return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+        if (h3 && ssShadowCandidateHitVoxy(d3, vx3, vpx3, c3.z * iw3 * 0.5 + 0.5, originViewZ + rayViewZSpan * t3,
+                                           projC, projD, vxParams, zThickness))
+            return max(float(i + 3 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
 #elif defined(DISTANT_HORIZONS)
         // 仅对原版天空槽位并发发射 DH 不透明深度读取，保持 4-way 内存级并行度
-        float dh0 = d0 >= 1.0 ? texelFetch(DH_DEPTH_OPAQUE, px0, 0).r : 1.0;
-        float dh1 = (v1 && d1 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px1, 0).r : 1.0;
-        float dh2 = (v2 && d2 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px2, 0).r : 1.0;
-        float dh3 = (v3 && d3 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px3, 0).r : 1.0;
+        float dh0 = (h0 && d0 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px0, 0).r : 1.0;
+        float dh1 = (h1 && d1 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px1, 0).r : 1.0;
+        float dh2 = (h2 && d2 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px2, 0).r : 1.0;
+        float dh3 = (h3 && d3 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px3, 0).r : 1.0;
 
-        if (ssShadowCandidateHitDh(d0, dh0, c0.z * iw0 * 0.5 + 0.5, rayViewZ,
-                                   projC, projD, dhProjC, negDhProjD, zThickness))
-            return max(float(i - contactSteps), 0.0) * invSteps;
+        if (h0 && ssShadowCandidateHitDh(d0, dh0, c0.z * iw0 * 0.5 + 0.5, originViewZ + rayViewZSpan * t0,
+                                         projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v1) break;
-        if (ssShadowCandidateHitDh(d1, dh1, c1.z * iw1 * 0.5 + 0.5, rayViewZ + stepViewZ,
-                                   projC, projD, dhProjC, negDhProjD, zThickness))
-            return max(float(i + 1 - contactSteps), 0.0) * invSteps;
+        if (h1 && ssShadowCandidateHitDh(d1, dh1, c1.z * iw1 * 0.5 + 0.5, originViewZ + rayViewZSpan * t1,
+                                         projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 1 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v2) break;
-        if (ssShadowCandidateHitDh(d2, dh2, c2.z * iw2 * 0.5 + 0.5, rayViewZ + stepViewZ * 2.0,
-                                   projC, projD, dhProjC, negDhProjD, zThickness))
-            return max(float(i + 2 - contactSteps), 0.0) * invSteps;
+        if (h2 && ssShadowCandidateHitDh(d2, dh2, c2.z * iw2 * 0.5 + 0.5, originViewZ + rayViewZSpan * t2,
+                                         projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 2 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v3) break;
-        if (ssShadowCandidateHitDh(d3, dh3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0,
-                                   projC, projD, dhProjC, negDhProjD, zThickness))
-            return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+        if (h3 && ssShadowCandidateHitDh(d3, dh3, c3.z * iw3 * 0.5 + 0.5, originViewZ + rayViewZSpan * t3,
+                                         projC, projD, dhProjC, negDhProjD, zThickness))
+            return max(float(i + 3 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
 #else
-        if (ssShadowCandidateHit(d0, c0.z * iw0 * 0.5 + 0.5, rayViewZ, projC, projD, zThickness))
-            return max(float(i - contactSteps), 0.0) * invSteps;
+        if (h0 && ssShadowCandidateHit(d0, c0.z * iw0 * 0.5 + 0.5, originViewZ + rayViewZSpan * t0,
+                                       projC, projD, zThickness))
+            return max(float(i - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v1) break;
-        if (ssShadowCandidateHit(d1, c1.z * iw1 * 0.5 + 0.5, rayViewZ + stepViewZ, projC, projD, zThickness))
-            return max(float(i + 1 - contactSteps), 0.0) * invSteps;
+        if (h1 && ssShadowCandidateHit(d1, c1.z * iw1 * 0.5 + 0.5, originViewZ + rayViewZSpan * t1,
+                                       projC, projD, zThickness))
+            return max(float(i + 1 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v2) break;
-        if (ssShadowCandidateHit(d2, c2.z * iw2 * 0.5 + 0.5, rayViewZ + stepViewZ * 2.0, projC, projD, zThickness))
-            return max(float(i + 2 - contactSteps), 0.0) * invSteps;
+        if (h2 && ssShadowCandidateHit(d2, c2.z * iw2 * 0.5 + 0.5, originViewZ + rayViewZSpan * t2,
+                                       projC, projD, zThickness))
+            return max(float(i + 2 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
         if (!v3) break;
-        if (ssShadowCandidateHit(d3, c3.z * iw3 * 0.5 + 0.5, rayViewZ + stepViewZ * 3.0, projC, projD, zThickness))
-            return max(float(i + 3 - contactSteps), 0.0) * invSteps;
+        if (h3 && ssShadowCandidateHit(d3, c3.z * iw3 * 0.5 + 0.5, originViewZ + rayViewZSpan * t3,
+                                       projC, projD, zThickness))
+            return max(float(i + 3 - SHADOW_SS_CONTACT_STEPS), 0.0) * invSteps;
 #endif
-        rayViewZ += stepViewZ * 4.0;
     }
 
     // miss 路径远场缩放与渲染边界向全亮淡出（命中分支已在循环内返回，保留远景接管影）

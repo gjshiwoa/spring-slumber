@@ -34,10 +34,10 @@ float waterEstimateSurfaceY(vec3 lightDirWorld) {
 
         float spZ = sp.z - SHADOW_BIAS_DEPTH;
         // 严格以 shadowtex1 > 0.5 && shadowtex0 < 0.5 门控：排除实心遮挡及 shadowcolor0 未清屏旧残留
-        float o = textureLod(shadowtex1, vec3(sp.xy, spZ), 0.0);
+        ivec2 texel = clamp(ivec2(sp.xy * shadowResF), ivec2(0), maxShadowTexel);
+        float o = step(spZ, texelFetch(shadowtex1, texel, 0).r);
         float v = textureLod(shadowtex0, vec3(sp.xy, spZ), 0.0);
         if (o > 0.5 && v < 0.5) {
-            ivec2 texel = clamp(ivec2(sp.xy * shadowResF), ivec2(0), maxShadowTexel);
             vec4 sc = texelFetch(shadowcolor0, texel, 0);
             if (sc.a < SHADOW_COLOR_WATER_TEST) {
                 float waterShadowZ = unpack2x8To16(sc.rg);
@@ -186,6 +186,8 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
     float stepWeight = cdfSpan * (invSigma * invSteps);
     float uvFootprintScale = uvStepRate * stepWeight;
 
+    float shadowResF = float(shadowMapResolution);
+    ivec2 maxShadowTexel = ivec2(shadowMapResolution - 1);
     float scatterSum = 0.0;
     for (int i = 0; i < WATER_UW_GODRAYS_STEPS; i++) {
         float u = (float(i) + dither) * invSteps;
@@ -197,7 +199,8 @@ vec3 waterUnderwaterGodrays(vec3 viewDirW, vec3 lightDirWorld, vec3 directIrradi
         float spZ = ndcPos.z * (SHADOW_DEPTH_SCALE * 0.5) + 0.5;
         float lit = 1.0;
         if (all(equal(clamp(spXY, 0.0, 1.0), spXY))) {
-            lit = textureLod(shadowtex1, vec3(spXY, spZ - 0.0002), 0.0);
+            ivec2 shadowTx = clamp(ivec2(spXY * shadowResF), ivec2(0), maxShadowTexel);
+            lit = step(spZ - 0.0002, texelFetch(shadowtex1, shadowTx, 0).r);
         }
         if (lit > 1e-3) {
             // 解码 R8 sqrt 压缩的 3D 光学焦散，保留暗隙与亮丝凸对比并软限幅防单帧萤火虫

@@ -164,6 +164,13 @@ vec3 ambientCapture(vec3 rayleighView, vec3 mieView, vec3 tauV) {
     return scatterAlbedo * (vec3(1.0) - exp(-tauV));
 }
 
+// 高空瑞利海拔修正随光源沉入地平线平滑退出：
+// 光源为负仰角时 r + hEff 的切线高度与 0.5 * R * zS^2 竞争，若保留按 z 缩放的 hEff，
+// 会使低仰角先落入地影而天顶仍处日照区，在头顶形成随太阳下沉不断缩小的假光圈
+float rayleighAltCorrectionScale(float zS) {
+    return smoothstep(-0.025, 0.0, zS);
+}
+
 // 单次散射天光（线性 HDR，未乘 SKY_BRIGHTNESS），同时输出散射截获比与路径透射率
 // direction 用于散射路径几何，phaseDirection 用于相函数夹角（支持地平线钳制与相位分离）
 vec3 atmosphericRadianceSingle(vec3 origin, vec3 direction, vec3 phaseDirection, vec3 lightDirection,
@@ -181,11 +188,12 @@ vec3 atmosphericRadianceSingle(vec3 origin, vec3 direction, vec3 phaseDirection,
     vec3 ozoneView    = OZONE_EXTINCTION_COEFFICIENTS     * ozoneAirMass(r, z, t);
     vec3 tauV = rayleighView + mieView * 1.11 + ozoneView;
 
-    // 瑞利高空有效散射高度修正（有限路径受 0.5*t*z 约束以保无穷档渐近一致）
+    // 瑞利高空有效散射高度修正（有限路径受 0.5*t*z 约束以保无穷档渐近一致；负日角平滑退出防天顶假光圈）
     vec3 tauS = lightOpticalDepth;
     vec3 tauSRay = tauS;
-    if (z > 0.0) {
-        float hEff = SKY_RAYLEIGH_ALT_CORRECTION * z;
+    float rayAltScale = rayleighAltCorrectionScale(zS);
+    if (z > 0.0 && rayAltScale > 0.0) {
+        float hEff = SKY_RAYLEIGH_ALT_CORRECTION * z * rayAltScale;
         if (t < 1e29) hEff = min(hEff, 0.5 * t * z);
         tauSRay = opticalDepthToSpace(r + hEff, zS);
     }
@@ -233,6 +241,7 @@ vec3 skyAmbientField(float observerRadius, vec3 lightWorld,
     // 天空半球：z = horizonCos + skySpan * u^2 向地平线加密，每环仅算一次 airMass / 透射率
     float invSkyBands = 1.0 / float(SKY_MS_SKY_BANDS);
     float invMieAzim  = 1.0 / float(SKY_MS_MIE_AZIMUTHS);
+    float rayAltScale = rayleighAltCorrectionScale(zS);
     for (int band = 0; band < SKY_MS_SKY_BANDS; band++) {
         float u = (float(band) + 0.5) * invSkyBands;
         float z = horizonCos + skySpan * (u * u);
@@ -245,8 +254,8 @@ vec3 skyAmbientField(float observerRadius, vec3 lightWorld,
         vec3 ozoneView    = OZONE_EXTINCTION_COEFFICIENTS    * ozoneAirMass(observerRadius, z, SKY_NO_HIT);
         vec3 tauV = rayleighView + mieView * 1.11 + ozoneView;
 
-        vec3 tauSRay = z > 0.0
-            ? opticalDepthToSpace(observerRadius + SKY_RAYLEIGH_ALT_CORRECTION * z, zS)
+        vec3 tauSRay = (z > 0.0 && rayAltScale > 0.0)
+            ? opticalDepthToSpace(observerRadius + SKY_RAYLEIGH_ALT_CORRECTION * z * rayAltScale, zS)
             : lightOpticalDepth;
         vec3 scatterRay = vec3(
             energyIntegralRatio(tauSRay.r, tauV.r),

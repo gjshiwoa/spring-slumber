@@ -1,5 +1,5 @@
-// deferred3：合成 Voxy 最近半透明层至 colortex6，并同步更新 colortex4 背景快照。
-// 位于 deferred2 之后、原版 water 之前；未启用 VOXY 时退化为 colortex6 透传。
+// deferred7：合成 Voxy 最近半透明层至 colortex6，并同步更新 colortex4 背景快照。
+// 位于 deferred6 之后、原版 water 之前；未启用 VOXY 时退化为 colortex6 透传。
 
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/globals/uniforms.glsl"

@@ -1,4 +1,4 @@
 #version 330 compatibility
-#define STAGE_FRAGMENT
 #define END
-#include "/program/deferred_init.glsl"
+#define STAGE_FRAGMENT
+#include "/program/deferred_gi.glsl"

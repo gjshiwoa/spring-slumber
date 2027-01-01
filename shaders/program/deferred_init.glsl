@@ -1,8 +1,6 @@
-// 延迟初始化 pass（deferred1）：解包 gbuffer（colortex4/5）完成不透明几何光照与天空/云绘制，
-// 输出线性主颜色 colortex6 与曝光归一化背景快照 colortex4（供水面折射/SSR）；
-// colortex7 顺序标记已前移至 deferred pass，免除本 pass 全屏读写 colortex7。
-// 天空与地形同 pass 执行以便全 SM 并行排布、避免小占比天空独立 pass 引发尾波空转与额外 colortex6 写带宽；
-// SR 超分启用时同步在 colortex31 写入相机重投影运动矢量（保留实体 MV），启用远景 LOD 时一并导出 colortex20 合并深度。
+// 延迟主光照 pass（deferred5）：解包 gbuffer（colortex4/5）并直接消费已降噪的 GI+AO（colortex0），
+// 完成不透明几何完整光照与天空/云绘制，一次输出线性主颜色 colortex6 与曝光归一化背景快照 colortex4（供水面折射与 SSR）。
+// 天空与地形同 pass 执行以便全 SM 并行排布；SR 超分启用时同步写入 colortex31 相机运动矢量（保留实体 MV）与 LOD 合并深度 colortex20。
 
 #define FULLSCREEN_DIRECT_TRANSMITTANCE
 #define FULLSCREEN_SURFACE_LIGHT
@@ -30,11 +28,11 @@
 #include "/lib/atmosphere/clouds.glsl"
 #include "/lib/lighting/caustics.glsl"
 #include "/lib/lighting/shadow.glsl"
+#include "/lib/lighting/rsm_gtao.glsl"
 #ifdef STAGE_FRAGMENT
 // 通用全屏 vsh 传入的帧数据（全 flat 免去逐片元 IPA 插值，须位于 lighting.glsl 之前供 shadeSurface 直接引用）
 flat in vec2 vJitter;
 flat in vec3 vSunDirection;
-flat in vec2 vSunHorizDir;
 flat in vec3 vMoonDirection;
 flat in vec3 vLightDirection;
 flat in vec3 vLightDirView;
@@ -46,10 +44,16 @@ flat in vec4 vCloudFieldUvRect;
 flat in vec3 vCloudSkyAmbient;
 #endif
 flat in vec3 vSkyAmbient;
-flat in vec3 vSkyAmbientSun;
-flat in vec3 vSkyAmbientAnti;
+flat in vec3 vSkyAmbientSh0;
+flat in vec3 vSkyAmbientShX;
+flat in vec3 vSkyAmbientShY;
+flat in vec3 vSkyAmbientShZ;
+flat in vec3 vSunAmbientBounce;
+#ifdef RSM_ACTIVE
+flat in float vRsmSunFactor;
+#endif
 flat in vec3 vHorizon;
-flat in float vExposure; // 背景快照编码用
+flat in float vExposure;
 flat in float vSkyLutValid;
 #endif
 #include "/lib/lighting/lighting.glsl"
@@ -59,15 +63,15 @@ flat in float vSkyLutValid;
 
 // 引擎输出指令须直接检查外部注入宏，避免旧版 OptiFine 误扫失活分支中的派生宏
 #if (defined(VOXY) || defined(DISTANT_HORIZONS)) && defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
-/* RENDERTARGETS: 4,6,20,31 */
+/* RENDERTARGETS: 6,4,20,31 */
 #elif defined(SR_INSTALLED) && defined(SR_SHOULD_APPLY_SCALE) && SR_SHOULD_APPLY_SCALE == 1
-/* RENDERTARGETS: 4,6,31 */
+/* RENDERTARGETS: 6,4,31 */
 #else
-/* DRAWBUFFERS:46 */
+/* DRAWBUFFERS:64 */
 #endif
 
-layout(location = 0) out vec4 outBgSnapshot; // colortex4：曝光归一化背景快照
-layout(location = 1) out vec4 outColor;      // colortex6：线性场景主颜色
+layout(location = 0) out vec4 outColor;      // colortex6：线性场景主颜色
+layout(location = 1) out vec4 outBgSnapshot; // colortex4：曝光归一化背景快照（供水面折射与 SSR）
 #if defined(LOD_ACTIVE) && defined(SR_UPSCALE)
 layout(location = 2) out vec4 outSrDepth;    // colortex20：SR 合并深度（原版投影域）
 layout(location = 3) out vec4 outMotion;     // colortex31：SR 运动矢量
@@ -168,13 +172,18 @@ void main() {
         }
 #endif // DIM_NO_ATMOSPHERE
     } else {
-        // 尽早发射 gbuffer 读取，利用视角位置/视距/时域抖动 ALU 隐藏 colortex4/5 的 LGSB 延迟
+        // 尽早并发发射 gbuffer 与已降噪 GI+AO 读取，利用坐标重建与抖动 ALU 隐藏 LGSB 延迟
 #ifdef VOXY
         vec4 gAlbedoSpec = lodMaterial;
 #else
         vec4 gAlbedoSpec = texelFetch(colortex4, pixel, 0);
 #endif
         vec4 gNormalLm = texelFetch(colortex5, pixel, 0);
+#ifdef GI_AO_ACTIVE
+        vec4 giAo = texelFetch(colortex0, pixel, 0);
+#else
+        vec4 giAo = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
 
 #ifdef LOD_ACTIVE
         // LOD 已由独立深度重建位置，避免重复计算原版投影
@@ -183,7 +192,6 @@ void main() {
         vec3 viewPos = screenToViewCanonical(uv, depth);
 #endif
         float distWorld = length(viewPos);
-        float dither = temporalBayer64(gl_FragCoord.xy);
 
 #ifdef VOXY
         vec4 gAlbedo = lodAlbedo;
@@ -210,8 +218,9 @@ void main() {
 #else
             vec4 specMap = vec4(0.0);
 #endif
-            color = shadeSurface(albedo, normalView, lm, viewPos, distWorld, dither,
-                                 vDirectTransmittance, sssStrength, specMap);
+            bool isHand = depth < TAA_HAND_DEPTH;
+            color = shadeSurface(albedo, normalView, lm, viewPos, distWorld,
+                                 vDirectTransmittance, sssStrength, specMap, giAo, isHand);
         }
     }
 
@@ -230,9 +239,9 @@ void main() {
                   srSceneMotionVector(uv, depth), 0.0, 1.0);
 #endif
 
-    // 写入曝光归一化背景快照至 colortex4，供水面位移采样解码使用
-    outBgSnapshot = vec4(clamp(color * vExposure / WATER_BG_SNAPSHOT_HEADROOM, 0.0, 1.0), 1.0);
+    float snapScale = vExposure / WATER_BG_SNAPSHOT_HEADROOM;
     outColor = vec4(color, 1.0);
+    outBgSnapshot = vec4(clamp(color * snapScale, 0.0, 1.0), 1.0);
 }
 
 #endif

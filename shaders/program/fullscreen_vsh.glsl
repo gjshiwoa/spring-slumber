@@ -10,25 +10,28 @@
 out vec2 vTexCoord;
 flat out vec2 vJitter;
 flat out float vExposure;
-#if defined(FULLSCREEN_TAA_REPROJECT) || defined(FULLSCREEN_FOG)
+#if defined(FULLSCREEN_TAA_REPROJECT) || defined(FULLSCREEN_FOG) || defined(FULLSCREEN_GI_REBLUR) || defined(FULLSCREEN_GI_TRACE)
 flat out vec2 vProjInvXY;
+flat out vec2 vInvViewSize;
 #endif
 #if defined(FULLSCREEN_FOG) && defined(WATER_FOG) && defined(WATER_UW_GODRAYS) && defined(CAUSTICS_3D_SAMPLER) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
 flat out float vWaterSurfaceY;
 #endif
 #ifdef FULLSCREEN_TAA_REPROJECT
+flat out vec2  vPrevJitterPx;
 flat out float vInvExposure;
 flat out float vExposureRatio;
 flat out mat3  vCurrToPrevRot;
 flat out vec3  vCurrToPrevTrans;
 flat out vec3  vCurrToPrevHandTrans;
-flat out vec2  vInvViewSize;
 #ifdef TAAU
 flat out float vStillScale;
 #endif
 #endif
+#if defined(FULLSCREEN_GI_REBLUR) && defined(RSM_ACTIVE)
+flat out vec2 vReblurRotCsSn;
+#endif
 flat out vec3 vSunDirection;
-flat out vec2 vSunHorizDir;
 flat out vec3 vMoonDirection;
 flat out vec3 vLightDirection;
 flat out vec3 vLightDirView;
@@ -55,15 +58,28 @@ flat out float vOpenDrtDawn;
 #endif
 #endif
 flat out vec3 vSkyAmbient;
-flat out vec3 vSkyAmbientSun;
-flat out vec3 vSkyAmbientAnti;
+#ifdef FULLSCREEN_SURFACE_LIGHT
+flat out vec3 vSkyAmbientSh0;
+flat out vec3 vSkyAmbientShX;
+flat out vec3 vSkyAmbientShY;
+flat out vec3 vSkyAmbientShZ;
+flat out vec3 vSunAmbientBounce;
+#ifdef RSM_ACTIVE
+flat out float vRsmSunFactor;
+#endif
+#endif
 flat out vec3 vHorizon;
 flat out float vSkyLutValid;
 
 void main() {
     gl_Position = ftransform();
     vTexCoord = gl_MultiTexCoord0.xy;
-#if defined(FULLSCREEN_RENDER_REGION) && (defined(TAAU) || defined(SR_UPSCALE))
+#ifdef FULLSCREEN_HALF_RENDER_REGION
+    // 半渲染分辨率 pass（如 deferred1 RSM+GTAO）将 quad 裁切至左下 ceil(regionSize * 0.5) 像素区
+    vec2 halfScale = min(ceil(renderRegionSize() * 0.5) / vec2(viewWidth, viewHeight), vec2(1.0));
+    gl_Position.xy = gl_Position.xy * halfScale + (halfScale - 1.0) * gl_Position.w;
+    vTexCoord *= halfScale;
+#elif defined(FULLSCREEN_RENDER_REGION) && (defined(TAAU) || defined(SR_UPSCALE))
     // TAAU / SR 启用且声明 FULLSCREEN_RENDER_REGION 时，将 quad 缩至左下渲染子区域
     vec2 regionScale = renderRegionScale();
     gl_Position.xy = gl_Position.xy * regionScale + (regionScale - 1.0) * gl_Position.w;
@@ -71,10 +87,16 @@ void main() {
 #endif
     vJitter = taaJitterUV();
 
-#if defined(FULLSCREEN_TAA_REPROJECT) || defined(FULLSCREEN_FOG)
+#if defined(FULLSCREEN_TAA_REPROJECT) || defined(FULLSCREEN_FOG) || defined(FULLSCREEN_GI_REBLUR) || defined(FULLSCREEN_GI_TRACE)
     vProjInvXY = 1.0 / vec2(gbufferProjection[0].x, gbufferProjection[1].y);
+    vInvViewSize = 1.0 / vec2(viewWidth, viewHeight);
+#endif
+#if defined(FULLSCREEN_GI_REBLUR) && defined(RSM_ACTIVE)
+    float reblurAngle = fract(float(frameCounter & 255) * GOLDEN_RATIO + 0.38196601) * TAU;
+    vReblurRotCsSn = vec2(cos(reblurAngle), sin(reblurAngle));
 #endif
 #ifdef FULLSCREEN_TAA_REPROJECT
+    vPrevJitterPx = taaPrevJitterSample();
     vec2 expPair = readAdaptedExposurePair();
     float exposure = expPair.x;
     vExposure = (exposure > 1e-4 && exposure < 1e4) ? exposure : 1.0; // 无效槽位回退 1.0
@@ -87,7 +109,6 @@ void main() {
     vCurrToPrevHandTrans = prevMvRot * gbufferModelViewInverse[3].xyz + gbufferPreviousModelView[3].xyz;
     vec3 taaCamDelta = cameraPosition - previousCameraPosition;
     vCurrToPrevTrans = vCurrToPrevHandTrans + prevMvRot * taaCamDelta;
-    vInvViewSize = 1.0 / vec2(viewWidth, viewHeight);
 #ifdef TAAU
     vStillScale = 1.0 - smoothstep(TAAU_STILL_CAM_SQ_LOW, TAAU_STILL_CAM_SQ_HIGH, dot(taaCamDelta, taaCamDelta));
 #endif
@@ -115,8 +136,6 @@ void main() {
 #endif
 
     vSunDirection = normalize(viewToWorldDirection(sunPosition));
-    float sunHorizLen = length(vSunDirection.xz);
-    vSunHorizDir = sunHorizLen > 1e-4 ? (vSunDirection.xz / sunHorizLen) : vec2(0.0);
     vMoonDirection = normalize(viewToWorldDirection(moonPosition));
     vLightDirView = normalize(shadowLightPosition);
     vLightDirection = normalize(viewToWorldDirection(shadowLightPosition));
@@ -137,12 +156,12 @@ void main() {
 #endif
 #endif
 #ifdef FULLSCREEN_CLOUD_TRANSMITTANCE
-    // 云层海拔处主光源透射率（与云天空盒烘焙同源）、云形状场矩形与纯大气天光（防自反馈）
+    // 云层海拔处主光源透射率（与云天空盒烘焙同源）、云形状场矩形与预烘焙纯大气天光（防自反馈）
     vCloudTransmittance = cloudDirectTransmittance(vLightDirection, vSunDirection);
     vec2 invCloudBuf = 1.0 / vec2(textureSize(colortex1, 0));
     vCloudFieldUvRect = cloudFieldRect() * invCloudBuf.xyxy;
     float cloudLutValid;
-    vCloudSkyAmbient = skyAmbientPureColor(cloudLutValid);
+    vCloudSkyAmbient = skyAmbientPureCached(cloudLutValid);
 #endif
 #if defined(FULLSCREEN_WATER_CELESTIAL) && !defined(DIM_NO_ATMOSPHERE)
     // 水面镜中日/月盘与日晕用纯物理透射率（与主天空解耦于地表晨光校色）
@@ -151,22 +170,40 @@ void main() {
 #endif
     vHorizon = observerHorizonGeometry();
 
-    // 天空 LUT 有效性探针与方向性天光环境色
+    // 天空 LUT 有效性探针与世界坐标 L1 球谐天光环境色
     float skyLutValid;
-    skyAmbientDirectional(vSkyAmbient, vSkyAmbientSun, vSkyAmbientAnti, skyLutValid);
+#ifdef FULLSCREEN_SURFACE_LIGHT
+    vec3 sh0;
+    vec3 shX;
+    vec3 shY;
+    vec3 shZ;
+    skyAmbientSH(sh0, shX, shY, shZ, skyLutValid);
     vSkyLutValid = skyLutValid;
-#if defined(FULLSCREEN_SURFACE_LIGHT) && !defined(DIM_NO_DIRECT_LIGHT)
-    // 晨昏竖直面侧向补光直接跟随 clearDawnWeight 平滑过渡，消除日出过地平线跳变；
-    // 同步将帧恒定的阳光间接反弹折叠进方向天光，免除片段端逐像素重算
+    // vSkyAmbient 始终保持纯天空盒朝上天光，不被地表 sunBounce 污染
+    vSkyAmbient = max(sh0 + shY, vec3(0.0));
+#ifndef DIM_NO_DIRECT_LIGHT
+    // 晴晨竖直面侧向补光平滑抬升 L0 并按同比例收敛水平 L1 方向差，消除日出过地平线跳变
     float sideDawn = clearDawnWeight();
-    vSkyAmbientSun = dawnSideLight(vSkyAmbientSun, vSkyAmbient, sideDawn);
-    vSkyAmbientAnti = dawnSideLight(vSkyAmbientAnti, vSkyAmbient, sideDawn);
-#ifdef FULLSCREEN_DIRECT_TRANSMITTANCE
-    vec3 sunBounce = surfaceSunAmbientBounce(vLightDirection, vDirectIrradiance * vDirectTransmittance);
-    vSkyAmbient += sunBounce;
-    vSkyAmbientSun += sunBounce;
-    vSkyAmbientAnti += sunBounce;
+    sh0 = dawnSideLight(sh0, vSkyAmbient, sideDawn);
+    float dawnHorizKeep = 1.0 - sideDawn * 0.59;
+    shX *= dawnHorizKeep;
+    shZ *= dawnHorizKeep;
 #endif
+    vSkyAmbientSh0 = sh0;
+    vSkyAmbientShX = shX;
+    vSkyAmbientShY = shY;
+    vSkyAmbientShZ = shZ;
+#if defined(FULLSCREEN_DIRECT_TRANSMITTANCE) && !defined(DIM_NO_DIRECT_LIGHT)
+    vSunAmbientBounce = surfaceSunAmbientBounce(vLightDirection, vDirectIrradiance * vDirectTransmittance);
+#else
+    vSunAmbientBounce = vec3(0.0);
+#endif
+#ifdef RSM_ACTIVE
+    vRsmSunFactor = smoothstep(0.0, 0.22, vSunDirection.y) * (1.0 - 0.75 * rainStrength);
+#endif
+#else
+    vSkyAmbient = skyAmbientColor(skyLutValid);
+    vSkyLutValid = skyLutValid;
 #endif
 }
 

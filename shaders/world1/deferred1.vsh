@@ -1,5 +1,5 @@
 #version 330 compatibility
-#define STAGE_VERTEX
 #define END
-#define FULLSCREEN_RENDER_REGION
-#include "/program/deferred_init.glsl"
+#define STAGE_VERTEX
+#define FULLSCREEN_HALF_RENDER_REGION
+#include "/program/deferred_gi.glsl"

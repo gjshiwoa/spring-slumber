@@ -115,6 +115,17 @@ vec2 taaJitterSample() {
 #endif
 }
 
+// 上一帧抖动偏移（渲染像素域 [-0.5, 0.5]，供抖动网格历史重投影对齐；SR 无上帧抖动 uniform 返回 0）
+vec2 taaPrevJitterSample() {
+#ifdef SR_UPSCALE
+    return vec2(0.0);
+#elif defined(TAAU)
+    return TAA_JITTER_SAMPLES[(frameCounter - 1) & 15] * TAA_JITTER_SCALE;
+#else
+    return TAA_JITTER_SAMPLES[(frameCounter - 1) & 7] * TAA_JITTER_SCALE;
+#endif
+}
+
 // 实际渲染区域像素尺寸与占比（SR 视口为整数截断，须以实际尺寸为准）
 vec2 renderRegionSize() {
 #ifdef SR_UPSCALE

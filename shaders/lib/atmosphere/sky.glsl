@@ -209,24 +209,20 @@ vec3 getSkyColor(vec3 dirView, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon
                             sunDirWorld, moonDirWorld, horizon, lutValid);
 }
 
-#ifdef CLOUDS_2D
-
-// 云天空盒纹素坐标 -> 世界方向（上半球八面体逆映射，y >= 0）
+// 上半球八面体天空盒纹素坐标 -> 世界方向（y >= 0）
 vec3 cloudSkyboxDir(ivec2 local) {
     vec2 oct = (vec2(local) + 0.5) / float(SKYBOX_LUT_SIZE);
     return decodeHemiOctahedralY(oct);
 }
 
-// 按世界方向采样上半球八面体云天空盒，返回未预乘 (rgb, alpha)；地平线以下直接返回 0
+// 按世界方向采样完整上半球八面体天空盒，返回 (合成后天空+气辉+云 rgb, 云不透明度 a)；y < 0 自动钳至地平线
 vec4 sampleCloudSkybox(vec3 dirWorld) {
-    if (dirWorld.y <= 0.0) return vec4(0.0);
     vec2 texel = 1.0 / vec2(textureSize(gaux4, 0));
     vec2 oct = encodeHemiOctahedralY(dirWorld);
     vec2 localUv = vec2(lutParamToTexelCenter(oct.x, float(SKYBOX_LUT_SIZE)),
                         lutParamToTexelCenter(oct.y, float(SKYBOX_LUT_SIZE)));
     return textureLod(gaux4, localUv * vec2(float(SKYBOX_LUT_SIZE)) * texel, 0.0);
 }
-#endif
 
 // 雨天天体淡出基因子：随 rainStrength 平滑收敛，配合幂次在 HDR 感知域匀速隐去并彻底归零
 float celestialRainFactor(float fadeStrength) {
@@ -459,10 +455,12 @@ vec3 skyViewLutTexel(ivec2 local, float observerRadius, vec3 horizon,
                                localLight, lightOpticalDepth, irradiance, ambientField);
 }
 
-// 完整天空盒（sky-view LUT + 夜空气辉 + 云层天空盒）25 方向半球积分，预烘焙至 colortex7 gutter（3 纹素）
-// slot: 0 = 半球均值 skyUp, 1 = +sunHoriz 竖直面 skySun, 2 = -sunHoriz 竖直面 skyAnti
-// 半步错开 8 方位（±22.5° 起）避开 0° 处 dawnFan 窄核与正前向 Mie 尖峰，且对日/夜完全对称无跳变
-vec4 skyboxAmbientBakeTexel(int slot, vec3 sunDirWorld, vec3 moonDirWorld, vec3 horizon, bool lutValid) {
+// 直接采样完整上半球八面体天空盒（已合成天空 LUT + 夜空气辉 + 可选云层）做 25 方向球面积分，
+// 预烘焙世界坐标 L1 球谐漫反射辐照度至 colortex7 gutter（4 纹素：sh0 + shX + shY + shZ）。
+// slot: 0 = L0 常数项 sh0, 1 = L1 世界 +X 项 shX, 2 = L1 世界 +Y 项 shY, 3 = L1 世界 +Z 项 shZ
+// 采样方位沿太阳半步错开（±22.5° 起）避开 0° 处 dawnFan 窄核与正前向 Mie 尖峰，投影基固定为世界轴，
+// 可将东西/南北不对称的云层与天空明暗自然投射至四面墙体，且对日/夜完全对称无跳变。
+vec4 skyboxAmbientBakeTexel(int slot, vec3 sunDirWorld, bool lutValid) {
     if (!lutValid) return vec4(0.0);
 
     vec2 sunHoriz = sunDirWorld.xz;
@@ -470,60 +468,49 @@ vec4 skyboxAmbientBakeTexel(int slot, vec3 sunDirWorld, vec3 moonDirWorld, vec3 
     sunHoriz = sunHorizLen > 1e-4 ? (sunHoriz / sunHorizLen) : vec2(1.0, 0.0);
     vec2 sideHoriz = vec2(-sunHoriz.y, sunHoriz.x);
 
-    // 4 层仰角：天顶 1 点 + 高/中/低 3 环各 8 点（共 25 方向），预烘焙 sinT 与 8 方位三角常量免循环内 SFU
-    const float ringY[4]     = float[4](1.0,  0.72, 0.42, 0.16);
-    const float ringSinT[4]  = float[4](0.0,  0.69397406, 0.90752410, 0.98711701);
-    const float ringUpW[4]   = float[4](0.18, 0.36, 0.30, 0.16);
-    const float ringSideW[4] = float[4](0.12, 0.28, 0.32, 0.28);
-    const vec2  azimDir[8]   = vec2[8](
+    // 4 层等立体角分布：天顶 1 点 + 高/中/低 3 环各 8 点（共 25 方向，权重和 = 1.0，sum(w*y) ≈ 0.50）
+    const float ringY[4]    = float[4](1.0,  0.72, 0.42, 0.16);
+    const float ringSinT[4] = float[4](0.0,  0.69397406, 0.90752410, 0.98711701);
+    const float ringW[4]    = float[4](0.12, 0.28, 0.30, 0.30);
+    const vec2  azimDir[8]  = vec2[8](
         vec2( 0.92387953,  0.38268343), vec2( 0.38268343,  0.92387953),
         vec2(-0.38268343,  0.92387953), vec2(-0.92387953,  0.38268343),
         vec2(-0.92387953, -0.38268343), vec2(-0.38268343, -0.92387953),
         vec2( 0.38268343, -0.92387953), vec2( 0.92387953, -0.38268343)
     );
 
-    // 天顶首点展开到循环外，内层固定 8 方位无条件分歧
-    vec3 zenRad = max(getSkyColorWorld(vec3(0.0, 1.0, 0.0), sunDirWorld, moonDirWorld, horizon, true), vec3(0.0));
-#ifdef CLOUDS_2D
-    vec4 zenCloud = sampleCloudSkybox(vec3(0.0, 1.0, 0.0));
-    zenRad = mix(zenRad, max(zenCloud.rgb, vec3(0.0)), clamp(zenCloud.a, 0.0, 1.0) * SKY_AMBIENT_CLOUD_INFLUENCE);
-#endif
-    float zenW = slot == 0 ? ringUpW[0] : (ringSideW[0] * 0.20);
-    vec3 accum = zenRad * zenW;
-    float weightSum = zenW;
+    // 下半球温和地面补底（与原标定 Top=1.0 / Wall=0.71 / Ceiling=0.42 对齐）与水平 L1 窗化（防强霞振铃负值）
+    const float groundFill  = 0.42;
+    const float horizWindow = 0.65;
+
+    vec3 zenRad = max(sampleCloudSkybox(vec3(0.0, 1.0, 0.0)).rgb, vec3(0.0));
+    vec3 accum = vec3(0.0);
+    if (slot == 0)      accum = zenRad * (ringW[0] * (0.5 * (1.0 + groundFill)));
+    else if (slot == 2) accum = zenRad * (ringW[0] * (1.0 - 0.5 * groundFill));
 
     for (int r = 1; r < 4; r++) {
         float y = ringY[r];
         float sinT = ringSinT[r];
-        float upW = ringUpW[r] * 0.125;
-        float sideBase = ringSideW[r] * 0.125;
+        float w = ringW[r] * 0.125;
         for (int k = 0; k < 8; k++) {
-            float cosPhi = azimDir[k].x;
-            float sinPhi = azimDir[k].y;
-            vec2 horiz = sunHoriz * cosPhi + sideHoriz * sinPhi;
+            vec2 horiz = sunHoriz * azimDir[k].x + sideHoriz * azimDir[k].y;
             vec3 dir = vec3(horiz.x * sinT, y, horiz.y * sinT);
+            vec3 rad = max(sampleCloudSkybox(dir).rgb, vec3(0.0));
 
-            vec3 rad = max(getSkyColorWorld(dir, sunDirWorld, moonDirWorld, horizon, true), vec3(0.0));
-#ifdef CLOUDS_2D
-            vec4 cloud = sampleCloudSkybox(dir);
-            rad = mix(rad, max(cloud.rgb, vec3(0.0)), clamp(cloud.a, 0.0, 1.0) * SKY_AMBIENT_CLOUD_INFLUENCE);
-#endif
-
-            float w;
             if (slot == 0) {
-                w = upW;
+                accum += rad * (w * (0.5 * (1.0 + groundFill)));
+            } else if (slot == 1) {
+                accum += rad * (w * dir.x * horizWindow);
+            } else if (slot == 2) {
+                accum += rad * (w * (y - 0.5 * groundFill));
             } else {
-                float sideProj = slot == 1 ? max(cosPhi, 0.0) : max(-cosPhi, 0.0);
-                w = sideBase * (0.20 * y + 0.80 * sinT * sideProj);
+                accum += rad * (w * dir.z * horizWindow);
             }
-            accum += rad * w;
-            weightSum += w;
         }
     }
 
     float baseScale = SKY_AMBIENT_BRIGHTNESS * SKY_AMBIENT_MULTI_SCALE;
-    float slotScale = slot == 0 ? baseScale : (baseScale * SKY_AMBIENT_SIDE_SCALE);
-    return vec4(accum * (slotScale / max(weightSum, 1e-5)), SKYVIEW_LUT_VALID_MARKER);
+    return vec4(accum * baseScale, SKYVIEW_LUT_VALID_MARKER);
 }
 
 #endif

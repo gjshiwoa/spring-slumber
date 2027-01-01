@@ -12,21 +12,24 @@ const float ALPHA_CUTOUT       = 0.1;  // cutout 默认下限阈值
 const float ALPHA_TEST_REF_MAX = 1.0;  // 防止异常 alphaTestRef 哨兵剔除整 draw
 // pass 侧统一 cutout 阈值（需引入 uniforms.glsl 后展开）
 #define CUTOUT_REF (clamp(alphaTestRef, ALPHA_CUTOUT, ALPHA_TEST_REF_MAX))
-// 原版平滑光照 AO 强度
-const float ambientOcclusionLevel = 1.0; // [0.0 0.5 1.0]
+// 原版平滑光照 AO 强度（默认关闭，避免与 GTAO 叠加导致双重黑角）
+const float ambientOcclusionLevel = 0.0; // [0.0 0.5 1.0]
 const float LIGHTMAP_MIN       = 1.0 / 32.0;
 const float LIGHTMAP_SPAN      = 15.0 / 16.0;
 
 // ---- 缓冲格式与清屏指令 ----
 // colortexNFormat 放在注释块内由引擎扫描，避免格式名进入 GLSL 编译
 /*
-const int colortex1Format  = R11F_G11F_B10F; // bloom 金字塔 + 右侧云形状场
+const int colortex0Format  = RGBA16F;        // GI+AO 跨帧历史 + REBLUR 递归输出（rgb=线性归一化RSM反弹, a=GTAO）
+const int colortex1Format  = R11F_G11F_B10F; // bloom 金字塔 + 云形状场
+const int colortex2Format  = RGBA16F;        // GI+AO 重投影元数据（r=线性深度, gb=世界八面体法线, a=historyLen）
 const int colortex3Format  = RGBA16F;        // TAA 历史（rgb=Reinhard压缩域, a=线性深度）
 const int colortex4Format  = RGBA16;         // gbuffer（albedo+specular）/ 背景快照
 const int colortex5Format  = RGBA16;         // gbuffer（八面体法线+lmcoord）
-const int colortex6Format  = RGBA16F;        // 线性 HDR 主颜色
+const int colortex6Format  = RGBA16F;        // 线性 HDR 主颜色（deferred1 阶段临时承载半分辨率 GI+AO 输出）
 const int colortex7Format  = RGBA16F;        // 杂项簇（云天空盒 / LUT / 曝光 / 顺序标记）
-const int colortex31Format = RGBA16F;        // SR 运动矢量（仅 SR 启用时引用）
+const int colortex31Format   = RGBA16F;        // SR 运动矢量（仅 SR 启用时引用）
+const int shadowcolor1Format = RG8;            // RSM VPL 迎光半球法线 xy（无效 VPL 写 0）
 */
 #if defined(VOXY) || defined(DISTANT_HORIZONS)
 #define LOD_ACTIVE
@@ -42,7 +45,9 @@ const int colortex17Format = RGBA32F;
 const bool colortex16Clear = true;
 const bool colortex17Clear = true;
 #endif
+const bool colortex0Clear      = false;                    // GI+AO 历史跨帧保留
 const vec4 colortex1ClearColor = vec4(0.0, 0.0, 0.0, 0.0); // 显式清零（默认纯白会污染 bloom 边缘）
+const bool colortex2Clear      = false;                    // GI+AO 重投影元数据跨帧保留
 const bool colortex3Clear      = false;                    // TAA 历史跨帧保留
 const bool colortex7Clear      = false;                    // 杂项槽位跨帧保留
 
@@ -60,7 +65,7 @@ const vec3 DIMENSION_SKY_COLOR = vec3(0.003, 0.002, 0.005);
 #endif
 
 // ---- 天空与大气（colortex7 左下角杂项簇布局 + Chapman 解析散射）----
-// colortex7 texel 布局：[0,180)² 上半球云天空盒 | 4px gutter（曝光/顺序标记 y=0、帧光 y=1..3、天光烘焙 y=16..18 错开 warp）| [184,384) 天空 LUT | [384,448) aerial LUT
+// colortex7 texel 布局：[0,180)² 上半球云天空盒 | 4px gutter（曝光/顺序标记 y=0、帧光 y=1..3、L1球谐天光 y=16..19、纯大气天光 y=20）| [184,384) 天空 LUT | [384,448) aerial LUT
 const int   SKYBOX_LUT_SIZE        = 180;
 const int   SKYVIEW_LUT_W          = 200;
 const int   SKYVIEW_LUT_H          = 100; // 日 / 月上下半区各 200×100
@@ -71,9 +76,11 @@ const ivec2 PASS_ORDER_MARKER_TEXEL = ivec2(SKYVIEW_LUT_ORIGIN_X - 1, 0);
 const ivec2 FRAME_DIRECT_LIGHT_TEXEL = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 1);
 const ivec2 FRAME_SUN_DISK_TEXEL     = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 2);
 const ivec2 FRAME_MOON_DISK_TEXEL    = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 3);
-const ivec2 AMBIENT_UP_TEXEL         = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 16);
-const ivec2 AMBIENT_SUN_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 17);
-const ivec2 AMBIENT_ANTI_TEXEL       = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 18);
+const ivec2 AMBIENT_SH0_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 16);
+const ivec2 AMBIENT_SHX_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 17);
+const ivec2 AMBIENT_SHY_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 18);
+const ivec2 AMBIENT_SHZ_TEXEL        = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 19);
+const ivec2 AMBIENT_PURE_TEXEL       = ivec2(SKYVIEW_LUT_ORIGIN_X - 2, 20);
 
 // Chapman r² 高斯密度散射模型（有效尺度高度 = H² / (2R)）
 const float EARTH_RADIUS                     = 6360e3;
@@ -323,8 +330,10 @@ const float WAVING_SLOW_SCALE  = 0.026; // noisetex.r（3.67 cyc/tile）对应�
 const float WAVING_FAST_SCALE  = 0.038; // noisetex.g（10.15 cyc/tile）对应约 2.6 格快摆周期
 const float WAVING_GUST_SCALE  = 0.0012; // noisetex.g（10.79 cyc/tile）对应顺风 ~26 格 / 横风 ~77 格阵风带（约 4~6 秒一阵）
 const mat2  WAVING_FAST_ROT    = mat2(0.80, -0.60, 0.60, 0.80);
-const float WAVING_DISTANCE    = 60.0;
-const float WAVING_FADE_RANGE  = 10.0;
+const float WAVING_DISTANCE          = 60.0;
+const float WAVING_FADE_RANGE        = 10.0;
+const float WAVING_SHADOW_DISTANCE   = 32.0; // 阴影侧晃动上限（超距 2 cm 摆幅 < 0.2 阴影纹素，平滑收束）
+const float WAVING_SHADOW_FADE_RANGE = 8.0;
 const mat2  WAVING_GUST_ROT    = mat2(0.900447, -0.434966, 0.434966, 0.900447);
 const float WAVING_GUST_SPEED  = 12.0;
 
@@ -355,9 +364,9 @@ const float AGX_TOE_POWER      = 1.5;
 const float AGX_SHOULDER_POWER = 1.5;
 const float AGX_CURVE_GAMMA    = 2.4;
 const float AGX_POST_HUE_MIX   = 0.4;   // Blender 4.0 形成后色相混合比（保留 60% 形成前色相）
-const float ACES_ADDITIVE      = 1.25;
-const float FILMIC_ADDITIVE    = 0.2;
-const float HABLE_ADDITIVE     = 2.0;
+const float ACES_ADDITIVE      = 1.03;
+const float FILMIC_ADDITIVE    = 0.12;
+const float HABLE_ADDITIVE     = 2.15;
 const float HABLE_WHITE_POINT  = 16.29;
 
 // 色彩滤镜（tonemap 前线性域，1.0 为直通）
@@ -499,8 +508,7 @@ const float TIME_NIGHT_RAMP             = 40.0; // 月亮过地平线淡入斜�
 const float SKY_AMBIENT_BRIGHTNESS      = 4.5;
 const float SKY_AMBIENT_MULTI_SCALE     = 0.62;
 const float SKY_AMBIENT_SIDE_SCALE      = 0.73; // 竖直面天空盒半球环境光对称标定（日 / 夜同权）
-const float SKY_AMBIENT_CLOUD_INFLUENCE = 0.80; // 云层天空盒融入场景环境光的物理权重
-const float SURFACE_AMBIENT_SUN_BOUNCE  = 0.015; // 地表环境光中的阳光间接反弹比重
+const float SURFACE_AMBIENT_SUN_BOUNCE  = 0.015; // 地表环境光中的阳光间接反弹比重（RSM 覆盖区内由真实反弹替代）
 const vec3  DAY_SKY_AMBIENT             = vec3(6.4, 8.9, 17.6);     // LUT 无效时的回退天光
 const vec3  NIGHT_SKY_AMBIENT           = DAY_SKY_AMBIENT * 5.0e-4;
 const vec3  TORCHLIGHT_COLOR            = vec3(1.12, 0.48, 0.17) * PI;
@@ -557,11 +565,16 @@ const int   shadowMapResolution      = 2048;  // [1024 2048 4096]
 // 阴影覆盖半径（米）
 const float shadowDistance           = 128.0; // [64.0 96.0 128.0 192.0 256.0]
 const float shadowDistanceRenderMul  = 1.0;
+const float entityShadowDistanceMul  = 0.25;  // 实体阴影距离倍率（默认 128 格档对应 32 格，中远景交由屏幕空间阴影补齐）
 // 太阳轨迹倾角（度）
 const float sunPathRotation          = -30.0; // [-40.0 -30.0 -20.0 -10.0 0.0 10.0 20.0 30.0 40.0]
 const bool  shadowHardwareFiltering0 = true;  // shadowtex0 硬件 PCF
-const bool  shadowHardwareFiltering1 = true;  // shadowtex1 硬件 PCF（仅不透明深度比较）
-const bool  shadowcolor0Clear        = false; // 仅半透明覆写且消费端以 shadowtex1>shadowtex0 门控，免每帧清屏写带宽
+const bool  shadowHardwareFiltering1 = false; // shadowtex1 保留原始不透明深度（供 RSM 重建坐标，PCF 显式比较）
+const bool  shadowtex1Mipmap         = false; // 禁用 shadow mipmap 生成，节省低配每帧开销
+const bool  shadowcolor0Mipmap       = false;
+const bool  shadowcolor1Mipmap       = false;
+const bool  shadowcolor0Clear        = false; // 消费端以 shadowtex1 < 1.0 门控，免每帧清屏写带宽
+const bool  shadowcolor1Clear        = false;
 const float SHADOW_DISTORT_FACTOR    = 0.85;
 const float SHADOW_DEPTH_SCALE       = 0.2;
 const int   SHADOW_PCF_SAMPLES       = 12;
@@ -612,29 +625,34 @@ const float CAUSTICS_DIST_FADE_END    = 68.0;  // 远距焦散淡出终点（格
 const vec3  WATER_SUN_ABSORPTION      = vec3(0.18, 0.045, 0.025); // 阳光穿透水柱的比尔-朗伯吸收系数（每格）
 const float SHADOW_COLOR_WATER_A      = 0.5;
 const float SHADOW_COLOR_WATER_TEST   = 0.75;
+const float SHADOW_COLOR_RSM_SKY_BASE = 0.78;  // 不透明 RSM 天光掩码打包下界（> WATER_TEST 避免与水面标记冲突）
+const float SHADOW_SOLID_RSM_MIP      = 3.0;   // 实心 RSM 颜色高 mip 采样（缩小地形图集工作集，提升 L1/L2 命中）
 // 水焦散 HDR 重建亮度倍率
 #define WATER_CAUSTICS_BOOST 2.0 // [1.5 2.0 2.8 3.6]
 
 // ---- 屏幕空间追踪阴影（近距接触影 + 超距接管）----
 #define SHADOW_SCREEN_SPACE
 #ifdef SHADOW_SCREEN_SPACE
-const int   SHADOW_SS_STEPS           = 8;
-const int   SHADOW_SS_CONTACT_STEPS   = 3;
-const float SHADOW_SS_START_BIAS_NEAR = 0.01;
-const float SHADOW_SS_START_BIAS_FAR  = 0.03;
-const float SHADOW_SS_DEPTH_BIAS_ULPS = 2.0;
-const float SHADOW_SS_LENGTH_NEAR     = 0.4;
-const float SHADOW_SS_LENGTH_FAR      = 10.0;
-const float SHADOW_SS_THICKNESS_NEAR  = 0.1;
-const float SHADOW_SS_THICKNESS_FAR   = 10.0;
-const float SHADOW_SS_EDGE_START      = 0.75;
-const float SHADOW_SS_EDGE_END        = 0.9;
-const float SHADOW_SS_NEAR_BOUNDARY   = 0.7;
-const float SHADOW_SS_HANDOVER        = 0.9;
-const float SHADOW_SS_GATE            = 0.01;
+const int   SHADOW_SS_STEPS               = 8;
+const int   SHADOW_SS_CONTACT_STEPS       = 4;
+const float SHADOW_SS_START_BIAS_NEAR     = 0.01;
+const float SHADOW_SS_START_BIAS_FAR      = 0.03;
+const float SHADOW_SS_DEPTH_BIAS_ULPS     = 2.0;
+const float SHADOW_SS_LENGTH_NEAR         = 1.2;
+const float SHADOW_SS_LENGTH_FAR          = 10.0;
+const float SHADOW_SS_LOD_LENGTH_SLOPE    = 0.06; // 超出有效阴影距离后的 LOD 射线长度增长斜率（米/米）
+const float SHADOW_SS_STEP_QUAD_WEIGHT    = 0.85; // 渐进步进二次项权重（首步紧贴细节与 1 格台阶，末步保持长程覆盖）
+const float SHADOW_SS_THICKNESS_NEAR      = 0.22;
+const float SHADOW_SS_THICKNESS_FAR       = 10.0;
+const float SHADOW_SS_THICKNESS_RAY_RATIO = 0.20; // 随射线长度保持的最小厚度窗比例，防止中近距步进跳过薄几何
+const float SHADOW_SS_EDGE_START          = 0.75;
+const float SHADOW_SS_EDGE_END            = 0.9;
+const float SHADOW_SS_NEAR_BOUNDARY       = 0.7;
+const float SHADOW_SS_HANDOVER            = 0.9;
+const float SHADOW_SS_GATE                = 0.01;
 // 屏幕空间阴影整体强度
 #define SHADOW_SS_STRENGTH 1.0 // [0.5 0.75 1.0]
-const float SHADOW_SS_FAR_SCALE       = 1.0;
+const float SHADOW_SS_FAR_SCALE           = 1.0;
 #endif
 
 // ---- 水面与水下雾 ----
@@ -789,7 +807,74 @@ const float WATER_GLINT_ROUGHNESS_SCALE      = 0.85; // 滤除波谱斜率方差
 // 水面波光亮度
 #define WATER_GLINT_BRIGHTNESS 1.0 // [0.5 1.0 2.0]
 
-// ---- 雨天地表湿滑（法线压平 + deferred2 SSR）----
+// ---- 全局光照与环境光遮蔽（RSM + GTAO，1/4 交错时域累积 + REBLUR 自适应递归降噪）----
+// RSM 漫反射全局光照开关（关闭时 shadow_solid/cutout 退回纯深度 Early-Z，仅主世界生效）
+#define RSM_GI
+#ifdef RSM_GI
+// Iris shadow.culling = reversed 的玩家周围免剔除半径（覆盖 32 格最大 RSM 半径 + 4 格余量）
+const float voxelDistance            = 36.0;
+#endif
+// RSM 阴影空间采样数（4=核显极速, 8=默认均衡, 12=精细）
+#define RSM_SAMPLES 8 // [4 8 12]
+// RSM 物理搜索半径（格，在未扭曲阴影空间撒点后扭曲，不受相机距离与阴影距离影响）
+#define RSM_RADIUS 32.0 // [8.0 14.0 20.0 26.0 32.0]
+// RSM 间接光反弹强度
+#define RSM_GI_STRENGTH 1.0 // [0.5 1.0 1.5 2.0]
+
+// GTAO 屏幕空间环境光遮蔽开关（全维度生效：主世界 / 下界 / 末地）
+#define GTAO
+// GTAO 方位角切片数（每切片双向 3 步；1=极速 6 taps, 2=默认 12 taps, 3=精细 18 taps）
+#define GTAO_SLICES 2 // [1 2 3]
+// GTAO 环境光遮蔽强度
+#define GTAO_STRENGTH 1.0 // [0.5 1.0 1.5]
+
+// 内部激活派生宏（仅逻辑消费，不得用于门控 DRAWBUFFERS / shaders.properties）
+#if defined(RSM_GI) && !defined(DIM_NO_SHADOW) && !defined(DIM_NO_DIRECT_LIGHT)
+#define RSM_ACTIVE
+#endif
+#if defined(RSM_ACTIVE) || defined(GTAO)
+#define GI_AO_ACTIVE
+#endif
+
+const float RSM_BOUNCE_GAIN          = 1.20;  // 1-bounce 能量补偿（以 RSM_REF_RADIUS 为亮度基准）
+const float RSM_REF_RADIUS           = 14.0;  // 跨半径亮度归一化基准半径（格）
+const float RSM_REF_HEIGHT           = 4.0;   // 参考视角因子特征高度（格，水平+垂直墙综合）
+const float RSM_DIST_BIAS_SQ         = 1.5;   // 1/(d^2 + bias) 防近距奇点萤火虫
+const float RSM_NORMAL_OFFSET        = 0.15;  // 接收点沿法线微偏（格），避免同平面自采样过爆
+const float RSM_MAX_TOTAL_CONTRIB    = 12.0;  // 按 1/nSamples 折算单样本几何权重上限，确保 4/8/12 样本截断无偏
+const float RSM_BOUNCE_CAP           = 1.35;  // 归一化反弹反射率上限（防极端角落叠加溢出）
+const float RSM_SKY_POWER            = 2.4;   // 接收点天光幂次调制（露天 1.0，窗边柔和漫入，室内深处平滑暗下防穿墙漏光）
+const float RSM_VPL_SKY_HIGH         = 0.25;  // VPL 表面天光权重上限
+const float RSM_FADE_START_FRAC      = 0.80;  // 接近有效阴影距离时的 RSM 淡出起点（×effShadowDist）
+const float RSM_SKY_AMBIENT_SCALE_DOWN = 0.24; // RSM 覆盖区内朝下面天光基底倍率（压低假蓝地反，由真实彩色反弹主导）
+const float RSM_SKY_AMBIENT_SCALE_UP   = 0.55; // RSM 覆盖区内朝天面天光基底倍率（保留树荫蓝天冷光并柔和 0.8D~1.0D 过渡）
+const int   RSM_FLUX_TILE_RES        = 128;   // colortex1 左下角预降采样线性 RSM Flux 槽位边长（64 KB 驻留 L1/L2）
+
+const int   GTAO_STEPS               = 3;     // 每侧非均匀步进次数（二次分布兼顾紧贴墙角与中尺度遮蔽）
+const float GTAO_RADIUS              = 2.2;   // GTAO 世界空间搜索半径（格）
+const float GTAO_MIN_RADIUS_PX       = 4.0;   // 最小屏幕搜索半径（渲染像素）
+const float GTAO_MAX_RADIUS_PX       = 84.0;  // 最大屏幕搜索半径（渲染像素，限制贴脸 Cache Miss）
+const float GTAO_POWER               = 1.4;   // 线性域 GTAO 对比幂次（搭配多反弹近似保持柔和自然的墙角接触影）
+const float GTAO_FADE_START          = 96.0;  // GTAO 观察距离淡出起点（格）
+const float GTAO_FADE_END            = 160.0; // GTAO 观察距离淡出终点（格）
+const float GTAO_BLOCK_AO_WEIGHT     = 0.60;  // 方块光受 AO 调制的柔和比重（非发光体洞穴/下界保留清晰接触暗角）
+
+const float GI_MAX_HISTORY           = 24.0;  // 最大有效历史累积帧数
+const float GI_TEMPORAL_DEPTH_REL    = 0.05;  // 重投影相对线性深度容差
+const float GI_TEMPORAL_DEPTH_ABS    = 0.08;  // 重投影绝对线性深度容差（格）
+const float GI_TEMPORAL_NORMAL_MIN   = 0.85;  // 重投影世界法线点积下限
+const float GI_REBLUR_CONVERGE       = 14.0;  // GTAO 半径收束至最小值的参考累积帧数
+const float GI_REBLUR_CONVERGE_GI    = 20.0;  // RSM GI 半径收束至最小值的参考累积帧数（线性缓降保低帧平滑）
+const float GI_REBLUR_WORLD_MAX_GI   = 1.35;  // 解遮挡初帧 RSM GI 物理搜索半径（格）
+const float GI_REBLUR_WORLD_MIN_GI   = 0.55;  // 收敛后 RSM GI 物理搜索半径（格，< 1 格墙厚防跨墙漏光）
+const float GI_REBLUR_MAX_RADIUS_MIN = 18.0;  // 初帧 RSM GI 像素半径下限（@720p 渲染高度基准）
+const float GI_REBLUR_MAX_RADIUS_MAX = 36.0;  // 初帧 RSM GI 像素半径上限（@720p 渲染高度基准）
+const float GI_REBLUR_MIN_RADIUS_MIN = 9.5;   // 收敛 RSM GI 像素半径下限（@720p 渲染高度基准）
+const float GI_REBLUR_MIN_RADIUS_MAX = 20.0;  // 收敛 RSM GI 像素半径上限（@720p 渲染高度基准）
+const float GI_REBLUR_MAX_RADIUS_AO  = 2.4;   // 解遮挡初帧 GTAO 最大模糊半径（渲染像素，防抹平墙角）
+const float GI_REBLUR_MIN_RADIUS_AO  = 1.15;  // 收敛后 GTAO 最小递归模糊半径（渲染像素，保底座锐度且覆盖紧邻像素）
+
+// ---- 雨天地表湿滑（法线压平 + deferred6 SSR）----
 #define WET_SURFACE
 #ifdef WET_SURFACE
 const float WET_SKY_LM_LOW        = 0.90;

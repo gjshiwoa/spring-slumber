@@ -1,5 +1,5 @@
 // Distant Horizons 不透明地形 gbuffer（dh_terrain）：早于原版地形执行，打包写入 colortex4/5。
-// 复用原版观察空间与 TAAU/SR 渲染子区域；支持新版 DISTANT_HORIZONS_TEXTURES 纹理混合与树叶 SSS 标记。
+// 复用原版观察空间与 TAAU/SR 渲染子区域；支持新版 DISTANT_HORIZONS_TEXTURES 纹理混合与植被 SSS 标记。
 
 #ifndef DISTANT_HORIZONS
 #define DISTANT_HORIZONS
@@ -54,11 +54,17 @@ void main() {
 
     vColor = gl_Color.rgb;
     vLmcoord = gl_MultiTexCoord2.xy;
+    bool vegetation = false;
 #ifdef DH_BLOCK_LEAVES
-    vMaterialID = dhMaterialId == DH_BLOCK_LEAVES ? MATERIAL_LOD_VEGETATION : MATERIAL_LOD;
-#else
-    vMaterialID = MATERIAL_LOD;
+    vegetation = dhMaterialId == DH_BLOCK_LEAVES;
 #endif
+#ifdef DH_BLOCK_UNKNOWN
+    // DH 3.5 将草方块归入 GRASS，独立草丛落入 UNKNOWN。用未混合纹理的顶点色筛选草绿和黄绿色。
+    vegetation = vegetation || (dhMaterialId == DH_BLOCK_UNKNOWN
+        && vColor.g > vColor.r * 1.04 && vColor.g > vColor.b * 1.25
+        && vColor.g - vColor.b > 0.08);
+#endif
+    vMaterialID = vegetation ? MATERIAL_LOD_VEGETATION : MATERIAL_LOD;
 }
 
 #endif
