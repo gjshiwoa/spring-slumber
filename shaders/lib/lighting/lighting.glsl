@@ -1,6 +1,6 @@
 // 延迟表面光照（线性空间）：辐照度汇总（直射 + L1 球谐天光 + RSM GI + GTAO 多反弹 + 方块光）乘 Lambert BRDF，另加直射 GGX 高光
 // 消费调用方声明的帧数据 varying（vLightDirection / vDirectIrradiance / vSunDirection / vSkyAmbientSh* / vSunAmbientBounce / vRsmSunFactor）
-// 依赖：uniforms.glsl、constants.glsl、utils/space.glsl、utils/noise.glsl、lighting/shadow.glsl、lighting/ambient.glsl、lighting/rsm_gtao.glsl（仅片段阶段）
+// 依赖：uniforms.glsl、constants.glsl、utils/color.glsl、utils/space.glsl、utils/noise.glsl、lighting/shadow.glsl、lighting/ambient.glsl、lighting/rsm_gtao.glsl（仅片段阶段）
 #ifndef LIB_LIGHTING_GLSL
 #define LIB_LIGHTING_GLSL
 
@@ -116,25 +116,40 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, float dis
 
     // 世界坐标 L1 球谐天光（C^∞ 平滑，自动映射云层与天空四向不对称明暗）
     vec3 shSky = evalSkyAmbientSH(vSkyAmbientSh0, vSkyAmbientShX, vSkyAmbientShY, vSkyAmbientShZ, normalWorld);
-    float downScale = 0.6 + 0.4 * clamp(normalWorld.y + 1.0, 0.0, 1.0);
 
 #ifdef RSM_ACTIVE
+    float downScale = 0.6 + 0.4 * clamp(normalWorld.y + 1.0, 0.0, 1.0);
     // 仅在 RSM 实际生效覆盖区（非手部/非水下/阴影距离内/晴日直射）按法向朝上度分级压低天光基底：
     // 朝天面保留较多蓝天冷光并柔和 0.8D~1.0D 过渡，朝下面压低假地面蓝反由真实彩色 RSM 反弹主导
     float rsmCoverage = 0.0;
-    if (!isHand && isEyeInWater == 0) {
+    if (!isHand && isEyeInWater == 0 && vRsmSunFactor > 0.0) {
         float rsmShadowDist = effectiveShadowDistance();
         float rsmDistFade = 1.0 - smoothstep(rsmShadowDist * RSM_FADE_START_FRAC, rsmShadowDist, distWorld);
         rsmCoverage = rsmDistFade * vRsmSunFactor;
     }
-    float dirSkyScale = mix(RSM_SKY_AMBIENT_SCALE_DOWN, RSM_SKY_AMBIENT_SCALE_UP,
-                            clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0));
-    float skyScale = mix(1.0, dirSkyScale, rsmCoverage);
-    vec3 skyIrradiance = (shSky * skyScale + vSunAmbientBounce * ((1.0 - rsmCoverage) * downScale)) * lmPow4.y;
+    vec3 skyBase = shSky;
+    if (rsmCoverage > 0.0) {
+        // 复用光照图天光权重提亮外露立面，朝天面适当减轻背阴蓝偏
+        float upN = max(normalWorld.y, 0.0);
+        float downN = max(-normalWorld.y, 0.0);
+        float sideScale = mix(0.48, RSM_SKY_AMBIENT_SCALE_SIDE, lmPow4.y);
+        float dirSkyScale = sideScale
+                          + (RSM_SKY_AMBIENT_SCALE_DOWN - sideScale) * downN
+                          + (RSM_SKY_AMBIENT_SCALE_UP - sideScale) * upN;
+        float skyDesat = mix(0.22, 0.65, upN);
+        skyBase = mix(shSky, vec3(rgbToLuma(shSky)), skyDesat * rsmCoverage)
+                * mix(1.0, dirSkyScale, rsmCoverage);
+    }
+    vec3 skyIrradiance = (skyBase + vSunAmbientBounce * ((1.0 - rsmCoverage) * downScale)) * lmPow4.y;
     vec3 giIrradiance = (!isHand && isEyeInWater == 0)
                       ? (giAo.rgb * directFull * RSM_GI_STRENGTH)
                       : vec3(0.0);
+#elif defined(DIM_NO_ATMOSPHERE)
+    // 下界 / 末地无天空光通道（lm.y 恒 0），直接消费维度方向性 L1 环境光并由 GTAO 提供局部遮蔽
+    vec3 skyIrradiance = shSky;
+    vec3 giIrradiance = vec3(0.0);
 #else
+    float downScale = 0.6 + 0.4 * clamp(normalWorld.y + 1.0, 0.0, 1.0);
     vec3 skyIrradiance = (shSky + vSunAmbientBounce * downScale) * lmPow4.y;
     vec3 giIrradiance = vec3(0.0);
 #endif

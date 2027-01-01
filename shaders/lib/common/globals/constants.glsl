@@ -798,8 +798,8 @@ const float WATER_SSR_HIT_TOLERANCE          = 0.1;
 const float WATER_SSR_HIT_BIAS               = 1.0;
 const float WATER_SSR_CONFIDENCE_START       = 0.65;
 const float WATER_SSR_DIR_MIN_DOT            = 0.94;
-const float WATER_SSR_EDGE_FADE_X            = 0.06; // 屏幕左右边缘倒影柔化宽度
-const float WATER_SSR_EDGE_FADE_Y            = 0.10; // 屏幕上下边缘倒影柔化宽度
+const float WATER_SSR_EDGE_FADE_X            = 0.015; // 屏幕左右边缘倒影柔化宽度
+const float WATER_SSR_EDGE_FADE_Y            = 0.03;  // 屏幕上下边缘倒影柔化宽度
 #define WATER_SSR_DIR_TRUST
 const float WATER_GLINT_EXP                  = 384.0;
 const float WATER_GLINT_EXP_MIN              = 18.0;
@@ -817,7 +817,7 @@ const float voxelDistance            = 36.0;
 // RSM 阴影空间采样数（4=核显极速, 8=默认均衡, 12=精细）
 #define RSM_SAMPLES 8 // [4 8 12]
 // RSM 物理搜索半径（格，在未扭曲阴影空间撒点后扭曲，不受相机距离与阴影距离影响）
-#define RSM_RADIUS 32.0 // [8.0 14.0 20.0 26.0 32.0]
+#define RSM_RADIUS 20.0 // [8.0 14.0 20.0 26.0 32.0]
 // RSM 间接光反弹强度
 #define RSM_GI_STRENGTH 1.0 // [0.5 1.0 1.5 2.0]
 
@@ -836,21 +836,22 @@ const float voxelDistance            = 36.0;
 #define GI_AO_ACTIVE
 #endif
 
-const float RSM_BOUNCE_GAIN          = 1.20;  // 1-bounce 能量补偿（以 RSM_REF_RADIUS 为亮度基准）
+const float RSM_BOUNCE_GAIN          = 1.35;  // 1-bounce 能量补偿（以 RSM_REF_RADIUS 为亮度基准）
 const float RSM_REF_RADIUS           = 14.0;  // 跨半径亮度归一化基准半径（格）
 const float RSM_REF_HEIGHT           = 4.0;   // 参考视角因子特征高度（格，水平+垂直墙综合）
-const float RSM_DIST_BIAS_SQ         = 1.5;   // 1/(d^2 + bias) 防近距奇点萤火虫
+const float RSM_DIST_BIAS_SQ         = 0.75;  // 1/(d^2 + bias) 防近距奇点萤火虫
 const float RSM_NORMAL_OFFSET        = 0.15;  // 接收点沿法线微偏（格），避免同平面自采样过爆
-const float RSM_MAX_TOTAL_CONTRIB    = 12.0;  // 按 1/nSamples 折算单样本几何权重上限，确保 4/8/12 样本截断无偏
 const float RSM_BOUNCE_CAP           = 1.35;  // 归一化反弹反射率上限（防极端角落叠加溢出）
 const float RSM_SKY_POWER            = 2.4;   // 接收点天光幂次调制（露天 1.0，窗边柔和漫入，室内深处平滑暗下防穿墙漏光）
 const float RSM_VPL_SKY_HIGH         = 0.25;  // VPL 表面天光权重上限
 const float RSM_FADE_START_FRAC      = 0.80;  // 接近有效阴影距离时的 RSM 淡出起点（×effShadowDist）
-const float RSM_SKY_AMBIENT_SCALE_DOWN = 0.24; // RSM 覆盖区内朝下面天光基底倍率（压低假蓝地反，由真实彩色反弹主导）
+const float RSM_SKY_AMBIENT_SCALE_DOWN = 0.15; // RSM 覆盖区内朝下面天光基底倍率（压低假蓝地反，由真实彩色反弹主导）
+const float RSM_SKY_AMBIENT_SCALE_SIDE = 0.60; // 完全外露立面的天光倍率
 const float RSM_SKY_AMBIENT_SCALE_UP   = 0.55; // RSM 覆盖区内朝天面天光基底倍率（保留树荫蓝天冷光并柔和 0.8D~1.0D 过渡）
 const int   RSM_FLUX_TILE_RES        = 128;   // colortex1 左下角预降采样线性 RSM Flux 槽位边长（64 KB 驻留 L1/L2）
 
-const int   GTAO_STEPS               = 3;     // 每侧非均匀步进次数（二次分布兼顾紧贴墙角与中尺度遮蔽）
+// 每侧非均匀步进次数（固定 3-way 并发展开，与 rsm_gtao.glsl 编译期校验配对）
+#define GTAO_STEPS 3
 const float GTAO_RADIUS              = 2.2;   // GTAO 世界空间搜索半径（格）
 const float GTAO_MIN_RADIUS_PX       = 4.0;   // 最小屏幕搜索半径（渲染像素）
 const float GTAO_MAX_RADIUS_PX       = 84.0;  // 最大屏幕搜索半径（渲染像素，限制贴脸 Cache Miss）

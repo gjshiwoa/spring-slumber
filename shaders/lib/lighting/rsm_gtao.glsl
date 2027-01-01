@@ -203,7 +203,6 @@ vec3 sampleRsmBounce(vec3 relWorldPos, vec3 normalWorld, float distWorld, float 
     float expStep = exp2(RSM_LOG2_TERM * invN);
     float expVal  = exp2(RSM_LOG2_TERM * (noiseB * invN));
     float areaScale = RSM_LOG_TERM * invN;
-    float sampleWeightCap = RSM_MAX_TOTAL_CONTRIB * invN;
     float shadowResF = float(shadowMapResolution);
     // 2x2 阴影纹素网格对齐 + 4 周期对角子格轮换：单帧仅触及 1/4 阴影纹素提升 L2 命中，周期短于时域窗免生低频闪动
     int sp = (frameCounter >> 2) & 3;
@@ -259,14 +258,14 @@ vec3 sampleRsmBounce(vec3 relWorldPos, vec3 normalWorld, float distWorld, float 
         vec3 flux1 = ok1 ? texelFetch(colortex1, fx1, 0).rgb : vec3(0.0);
 
         if (rsmEvalEmitterTerm(ok0, n0, pqDir0, w0)) {
-            bounceSum += flux0 * min(areaScale * w0, sampleWeightCap);
+            bounceSum += flux0 * w0;
         }
         if (rsmEvalEmitterTerm(ok1, n1, pqDir1, w1)) {
-            bounceSum += flux1 * min(areaScale * w1, sampleWeightCap);
+            bounceSum += flux1 * w1;
         }
     }
 
-    vec3 bounce = bounceSum * (RSM_BOUNCE_GAIN_NORM * skyGate * distFade);
+    vec3 bounce = bounceSum * (RSM_BOUNCE_GAIN_NORM * areaScale * skyGate * distFade);
     float bounceLuma = rgbToLuma(bounce);
     if (bounceLuma > RSM_BOUNCE_CAP) {
         bounce *= RSM_BOUNCE_CAP / bounceLuma;
@@ -327,24 +326,31 @@ bool giReconstructOpaqueViewPos(ivec2 pixel, float d, GiDepthParams p, out vec3 
 }
 #endif
 
-// 单 tap 地平线余弦更新：平方距离衰减 + 前景薄物体厚度启发式，保墙角接触影同时抑制树干/草叶黑晕
+// 单 tap 地平线余弦更新：平方距离衰减（向切平面基线 horizonCosBase 收敛，保留完整搜索半径）+ 前景薄物体厚度启发式
 void gtaoUpdateHorizon(vec3 tapPos, vec3 originPos, vec3 viewDir,
-                       float radiusSq, float invFalloffSpan, inout float maxHorizonCos) {
+                       float radiusSq, float invFalloffSpan, float horizonCosBase,
+                       inout float maxHorizonCos) {
     vec3 horizonVec = tapPos - originPos;
     float horizonLenSq = dot(horizonVec, horizonVec);
     if (horizonLenSq < 1e-5 || horizonLenSq >= radiusSq) return;
 
     float dzTowardsCam = dot(horizonVec, viewDir);
     float horizonCos = dzTowardsCam * inversesqrt(horizonLenSq);
+    // 衰减后结果不可能超过原 horizonCos，不高于当前最大地平线时直接早退免去 falloff 与双 smoothstep
+    if (horizonCos <= maxHorizonCos) return;
     float falloff = clamp((radiusSq - horizonLenSq) * invFalloffSpan, 0.0, 1.0);
     falloff *= falloff;
     // 前景遮挡体若显著凸向相机且远离表面，温和压低权重防轮廓黑边
     float thickAtten = 1.0 - 0.65 * smoothstep(0.60, 0.95, horizonCos)
                                   * smoothstep(0.35 * GTAO_RADIUS, 0.85 * GTAO_RADIUS, dzTowardsCam);
     falloff *= thickAtten;
-    horizonCos = mix(-1.0, horizonCos, falloff);
+    horizonCos = mix(horizonCosBase, horizonCos, falloff);
     maxHorizonCos = max(maxHorizonCos, horizonCos);
 }
+
+#if GTAO_STEPS != 3
+#error computeGtao uses fixed 3-way unrolled fetches; update unrolled taps when changing GTAO_STEPS.
+#endif
 
 // 屏幕空间地平线积分环境光遮蔽（GTAO，Jimenez et al. 2016 解析积分 + 单侧 3-way 无分支预取 + 理论上限归一化）
 float computeGtao(ivec2 fullPx, vec3 viewPos, float viewDist, vec3 viewDir, vec3 normalView,
@@ -424,7 +430,9 @@ float computeGtao(ivec2 fullPx, vec3 viewPos, float viewDist, vec3 viewDir, vec3
             float d1 = texelFetch(depthtex1, px1, 0).r;
             float d2 = texelFetch(depthtex1, px2, 0).r;
 
-            float maxHorizonCos = -1.0;
+            // 切平面无遮挡地平线余弦：cos(nAngle + side * PI/2) = -side * sinN（零三角函数开销）
+            float horizonCosBase = -side * sinN;
+            float maxHorizonCos = horizonCosBase;
             vec3 tapPos;
 
 #ifdef VOXY
@@ -436,32 +444,32 @@ float computeGtao(ivec2 fullPx, vec3 viewPos, float viewDist, vec3 viewDir, vec3
             float vx2 = (checkVoxy && ok2 && d2 >= TAA_HAND_DEPTH) ? texelFetch(vxDepthTexOpaque, vpx2, 0).r : 1.0;
 
             if (ok0 && giReconstructOpaqueViewPos(px0, d0, vx0, vpx0, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok1 && giReconstructOpaqueViewPos(px1, d1, vx1, vpx1, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok2 && giReconstructOpaqueViewPos(px2, d2, vx2, vpx2, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
 #elif defined(DISTANT_HORIZONS)
             float dh0 = (ok0 && d0 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px0, 0).r : 1.0;
             float dh1 = (ok1 && d1 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px1, 0).r : 1.0;
             float dh2 = (ok2 && d2 >= 1.0) ? texelFetch(DH_DEPTH_OPAQUE, px2, 0).r : 1.0;
 
             if (ok0 && giReconstructOpaqueViewPos(px0, d0, dh0, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok1 && giReconstructOpaqueViewPos(px1, d1, dh1, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok2 && giReconstructOpaqueViewPos(px2, d2, dh2, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
 #else
             if (ok0 && giReconstructOpaqueViewPos(px0, d0, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok1 && giReconstructOpaqueViewPos(px1, d1, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
             if (ok2 && giReconstructOpaqueViewPos(px2, d2, depthParams, tapPos))
-                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, maxHorizonCos);
+                gtaoUpdateHorizon(tapPos, originPos, viewDir, radiusSq, invFalloffSpan, horizonCosBase, maxHorizonCos);
 #endif
 
-            float hAngle = maxHorizonCos > -0.9999
+            float hAngle = maxHorizonCos > horizonCosBase + 1e-5
                 ? (nAngle + clamp(side * gtaoFastAcos(maxHorizonCos) - nAngle, -0.5 * PI, 0.5 * PI))
                 : (nAngle + side * (0.5 * PI));
             sliceVis += -cos(2.0 * hAngle - nAngle) + cosN + 2.0 * hAngle * sinN;

@@ -242,11 +242,18 @@ vec3 underwaterSurfaceColorScale(float lmSky) {
 vec3 forwardLightmapShade(vec3 albedoLinear, vec2 lm, vec3 skyAmbient) {
     vec2 lmPow4 = lm * lm;
     lmPow4 *= lmPow4;
-    vec3 irradiance = skyAmbient * lmPow4.y
+#ifdef DIM_NO_ATMOSPHERE
+    // 无天空光维度（下界 / 末地）lm.y 恒 0 且无直射光，直接按与延迟路径一致的定标消费维度环境光
+    vec3 skyTerm = skyAmbient;
+    const float brightnessScale = 1.0;
+#else
+    vec3 skyTerm = skyAmbient * lmPow4.y;
+    const float brightnessScale = FORWARD_LIGHTMAP_BRIGHTNESS;
+#endif
+    vec3 irradiance = skyTerm
                     + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)
                     + MIN_AMBIENT;
-    return (albedoLinear / PI) * irradiance * FORWARD_LIGHTMAP_BRIGHTNESS
-         * underwaterSurfaceColorScale(lm.y);
+    return (albedoLinear / PI) * irradiance * (brightnessScale * underwaterSurfaceColorScale(lm.y));
 }
 
 #ifdef STAGE_FRAGMENT
@@ -318,8 +325,13 @@ vec3 forwardEntityShade(vec3 albedoLinear, vec3 normalView, vec2 lm, vec3 viewPo
 
     float hemisphere = 0.6 + 0.4 * clamp(normalWorld.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 sunBounce = surfaceSunAmbientBounce(lightDirWorld, directLight);
+#ifdef DIM_NO_ATMOSPHERE
+    float skyWeight = hemisphere;
+#else
+    float skyWeight = lmPow4.y * hemisphere;
+#endif
     vec3 irradiance = directTerm
-                    + (skyAmbient + sunBounce) * (lmPow4.y * hemisphere)
+                    + (skyAmbient + sunBounce) * skyWeight
                     + TORCHLIGHT_COLOR * (lmPow4.x * TORCHLIGHT_NEAR_SCALE + lm.x * TORCHLIGHT_FLOOR_SCALE)
                     + MIN_AMBIENT;
     return (albedoLinear / PI) * irradiance * underwaterSurfaceColorScale(lm.y);

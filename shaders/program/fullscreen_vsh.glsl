@@ -182,12 +182,16 @@ void main() {
     // vSkyAmbient 始终保持纯天空盒朝上天光，不被地表 sunBounce 污染
     vSkyAmbient = max(sh0 + shY, vec3(0.0));
 #ifndef DIM_NO_DIRECT_LIGHT
-    // 晴晨竖直面侧向补光平滑抬升 L0 并按同比例收敛水平 L1 方向差，消除日出过地平线跳变
+    // 晴晨竖直面侧向补光平滑抬升 L0 并按同比例收敛水平 L1 方向差，同时扣减 L0 增量保朝天面稳定
     float sideDawn = clearDawnWeight();
-    sh0 = dawnSideLight(sh0, vSkyAmbient, sideDawn);
-    float dawnHorizKeep = 1.0 - sideDawn * 0.59;
-    shX *= dawnHorizKeep;
-    shZ *= dawnHorizKeep;
+    if (sideDawn > 0.0) {
+        vec3 sh0Orig = sh0;
+        sh0 = dawnSideLight(sh0, vSkyAmbient, sideDawn);
+        float dawnHorizKeep = 1.0 - sideDawn * 0.59;
+        shX *= dawnHorizKeep;
+        shZ *= dawnHorizKeep;
+        shY = max(shY - max(sh0 - sh0Orig, vec3(0.0)), min(shY, vec3(0.0)));
+    }
 #endif
     vSkyAmbientSh0 = sh0;
     vSkyAmbientShX = shX;

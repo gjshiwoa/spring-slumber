@@ -53,31 +53,58 @@ void main() {
 #ifdef RSM_ACTIVE
     if (!wroteColor && vRsmFluxActive > 0.5
      && pixel.x < RSM_FLUX_TILE_RES && pixel.y < RSM_FLUX_TILE_RES) {
-        // 2x2 盒式 texelFetch 仅平均有效不透明天光 VPL，避免水面打包深度(a=0.5)与低天光洞穴污染边界
+        // 2x2 盒式预筛选仅平均有效不透明天光 VPL：
+        // - shadowtex1 < 1.0 排除未清屏的空天空历史残影（shadowcolor0Clear = false）；
+        // - shadowcolor1.x + shadowcolor1.y > 0.05 排除水面(a=0.5)、彩玻/冰(a=1.0)与零天光洞穴（均写法线 0），
+        //   因为有效单位法线编码满足 enc.x + enc.y >= 1 - sqrt(2)/2 ≈ 0.293。
         int cellStep = max(shadowMapResolution / RSM_FLUX_TILE_RES, 1);
         int q0 = cellStep >> 2;
         int q1 = max((cellStep * 3) >> 2, q0);
         ivec2 baseTx = pixel * cellStep;
         ivec2 maxTx = ivec2(shadowMapResolution - 1);
 
-        vec4 s0 = texelFetch(shadowcolor0, min(baseTx + ivec2(q0, q0), maxTx), 0);
-        vec4 s1 = texelFetch(shadowcolor0, min(baseTx + ivec2(q1, q0), maxTx), 0);
-        vec4 s2 = texelFetch(shadowcolor0, min(baseTx + ivec2(q0, q1), maxTx), 0);
-        vec4 s3 = texelFetch(shadowcolor0, min(baseTx + ivec2(q1, q1), maxTx), 0);
+        ivec2 p0 = min(baseTx + ivec2(q0, q0), maxTx);
+        ivec2 p1 = min(baseTx + ivec2(q1, q0), maxTx);
+        ivec2 p2 = min(baseTx + ivec2(q0, q1), maxTx);
+        ivec2 p3 = min(baseTx + ivec2(q1, q1), maxTx);
 
-        const float invSkySpan = 1.0 / (1.0 - SHADOW_COLOR_RSM_SKY_BASE);
-        float m0 = clamp((s0.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
-        float m1 = clamp((s1.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
-        float m2 = clamp((s2.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
-        float m3 = clamp((s3.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
+        // 8-way 无分支并发发射 shadowtex1 + shadowcolor1，避免 3 轮串行 LGSB 停顿
+        float d0 = texelFetch(shadowtex1, p0, 0).r;
+        float d1 = texelFetch(shadowtex1, p1, 0).r;
+        float d2 = texelFetch(shadowtex1, p2, 0).r;
+        float d3 = texelFetch(shadowtex1, p3, 0).r;
+        vec2 n0 = texelFetch(shadowcolor1, p0, 0).rg;
+        vec2 n1 = texelFetch(shadowcolor1, p1, 0).rg;
+        vec2 n2 = texelFetch(shadowcolor1, p2, 0).rg;
+        vec2 n3 = texelFetch(shadowcolor1, p3, 0).rg;
 
-        vec3 fluxSum = vec3(0.0);
-        float validCnt = 0.0;
-        if (m0 > 1e-4) { fluxSum += srgbToLinear(s0.rgb) * m0; validCnt += 1.0; }
-        if (m1 > 1e-4) { fluxSum += srgbToLinear(s1.rgb) * m1; validCnt += 1.0; }
-        if (m2 > 1e-4) { fluxSum += srgbToLinear(s2.rgb) * m2; validCnt += 1.0; }
-        if (m3 > 1e-4) { fluxSum += srgbToLinear(s3.rgb) * m3; validCnt += 1.0; }
-        vec3 flux = validCnt > 0.0 ? (fluxSum / validCnt) : vec3(0.0);
+        bool v0 = d0 < 1.0 && (n0.x + n0.y) > 0.05;
+        bool v1 = d1 < 1.0 && (n1.x + n1.y) > 0.05;
+        bool v2 = d2 < 1.0 && (n2.x + n2.y) > 0.05;
+        bool v3 = d3 < 1.0 && (n3.x + n3.y) > 0.05;
+
+        vec3 flux = vec3(0.0);
+        if (v0 || v1 || v2 || v3) {
+            vec4 s0 = v0 ? texelFetch(shadowcolor0, p0, 0) : vec4(0.0);
+            vec4 s1 = v1 ? texelFetch(shadowcolor0, p1, 0) : vec4(0.0);
+            vec4 s2 = v2 ? texelFetch(shadowcolor0, p2, 0) : vec4(0.0);
+            vec4 s3 = v3 ? texelFetch(shadowcolor0, p3, 0) : vec4(0.0);
+
+            // 阈值 0.01 与 shadow.glsl vSkyMask 门控对齐，免疫 0.78 -> 199/255 的 RGBA8 向上量化残差
+            const float invSkySpan = 1.0 / (1.0 - SHADOW_COLOR_RSM_SKY_BASE);
+            float m0 = clamp((s0.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
+            float m1 = clamp((s1.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
+            float m2 = clamp((s2.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
+            float m3 = clamp((s3.a - SHADOW_COLOR_RSM_SKY_BASE) * invSkySpan, 0.0, 1.0);
+
+            vec3 fluxSum = vec3(0.0);
+            float validCnt = 0.0;
+            if (m0 > 0.01) { fluxSum += srgbToLinear(s0.rgb) * m0; validCnt += 1.0; }
+            if (m1 > 0.01) { fluxSum += srgbToLinear(s1.rgb) * m1; validCnt += 1.0; }
+            if (m2 > 0.01) { fluxSum += srgbToLinear(s2.rgb) * m2; validCnt += 1.0; }
+            if (m3 > 0.01) { fluxSum += srgbToLinear(s3.rgb) * m3; validCnt += 1.0; }
+            if (validCnt > 0.0) flux = fluxSum / validCnt;
+        }
         outColor = vec4(flux, 1.0);
         wroteColor = true;
     }
