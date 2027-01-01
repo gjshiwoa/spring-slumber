@@ -20,11 +20,41 @@ bool isVegetationId(float blockId) {
 
 #ifdef STAGE_FRAGMENT
 
+// 解码 labPBR / oldPBR 切线空间法线（由 rg 重建 z，避免 labPBR b 通道微 AO 污染法线朝向）
+vec3 decodeNormalTS(vec2 normalRg) {
+    vec2 xy = normalRg * 2.0 - 1.0;
+    float zSq = 1.0 - dot(xy, xy);
+    if (zSq <= 0.0) {
+        float invLen = inversesqrt(max(dot(xy, xy), 1e-8));
+        return vec3(xy * invLen, 0.0);
+    }
+    return vec3(xy, sqrt(zSq));
+}
+
+// 将 labPBR normals.b 微 AO 轻微施加至 sRGB albedo（线性域仅按 NORMAL_MICRO_AO_STRENGTH 轻压，再开方映射回 sRGB）
+vec3 applyNormalMicroAoSrgb(vec3 srgbColor, float normalAo) {
+    float aoLinear = mix(1.0, clamp(normalAo, 0.0, 1.0), NORMAL_MICRO_AO_STRENGTH);
+    return srgbColor * sqrt(aoLinear);
+}
+
+// 将视差自阴影可见性编码进 colortex4.g 低 8-bit 槽位（0=无遮蔽, 1..250=遮蔽度, >=251 保留给植被/LOD）
+float encodeParallaxShadowMarker(float baseMarker, float parallaxShadow) {
+#ifdef PARALLAX_SHADOW_ACTIVE
+    if (baseMarker < 0.5 / 255.0) {
+        float occCode = floor(clamp(1.0 - parallaxShadow, 0.0, 1.0) * PARALLAX_SHADOW_OCC_MAX + 0.5);
+        return occCode * (1.0 / 255.0);
+    }
+#endif
+    return baseMarker;
+}
+
 // 由已预取的法线贴图样本与预求屏幕导数构造 TBN 并变换至观察空间，便于调用方并发发射 normals/specular 隐藏 LGSB 延迟
 vec3 gbufferViewNormalFromSample(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, vec3 normalTexRgb, out vec3 geomNormalView) {
-    mat3 tbn = calculateTBN(dp1, dp2, duv1, duv2);
+    bool tbnValid;
+    mat3 tbn = calculateTBN(dp1, dp2, duv1, duv2, tbnValid);
     geomNormalView = tbn[2];
-    return normalize(tbn * (normalTexRgb * 2.0 - 1.0));
+    if (!tbnValid) return geomNormalView;
+    return normalize(tbn * decodeNormalTS(normalTexRgb.rg));
 }
 
 vec3 gbufferViewNormalFromSample(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, vec3 normalTexRgb) {

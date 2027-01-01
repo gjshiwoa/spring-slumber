@@ -200,6 +200,7 @@ void main() {
 #endif
         vec3 albedo = srgbToLinear(gAlbedo.rgb);
         float sssStrength = materialSSSStrength(gAlbedo.a);
+        float parallaxShadow = materialParallaxShadow(gAlbedo.a);
         vec3 normalView = decodeOctahedral(gNormalLm.rg);
 #ifdef LOD_ACTIVE
         if (lodSurface)
@@ -220,7 +221,8 @@ void main() {
 #endif
             bool isHand = depth < TAA_HAND_DEPTH;
             color = shadeSurface(albedo, normalView, lm, viewPos, distWorld,
-                                 vDirectTransmittance, sssStrength, specMap, giAo, isHand);
+                                 vDirectTransmittance, sssStrength, parallaxShadow,
+                                 specMap, giAo, isHand);
         }
     }
 

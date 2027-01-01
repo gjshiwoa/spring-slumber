@@ -1,5 +1,5 @@
 // 雨天地表湿滑场：露天门控 * 朝上度权重 * 水坑噪声 * 降雨强度
-// 供 gbuffer 湿面法线压平与延迟反射共用，确保两侧湿度一致
+// 供 deferred6 清漆水膜法线压平与延迟湿滑反射消费
 // 依赖：constants.glsl（WET_*）、uniforms.glsl（noisetex / rainStrength）
 #ifndef LIB_WETNESS_GLSL
 #define LIB_WETNESS_GLSL

@@ -7,10 +7,10 @@
 #ifdef STAGE_FRAGMENT
 
 // 表面光照主入口（normalView 须为单位向量，lm 为 remapLightmap 后值；giAo 为已解码的 colortex0，isHand 跳过 GI/AO）
-// sssStrength 控制植被 wrap 漫反射与阴影软化，specularMap 为 labPBR 高光贴图（r=光滑度, g=金属度）
+// sssStrength 控制植被 wrap 漫反射与阴影软化，parallaxShadow 为地形视差自阴影可见性，specularMap 为 labPBR 高光贴图（r=光滑度, g=金属度）
 vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, float distWorld,
-                  vec3 directTransmittance, float sssStrength, vec4 specularMap,
-                  vec4 giAo, bool isHand) {
+                  vec3 directTransmittance, float sssStrength, float parallaxShadow,
+                  vec4 specularMap, vec4 giAo, bool isHand) {
     vec3 normalWorld = viewToWorldDirection(normalView);
     vec2 lmPow4 = lm * lm;
     lmPow4 *= lmPow4;
@@ -63,6 +63,9 @@ vec3 shadeSurface(vec3 albedo, vec3 normalView, vec2 lm, vec3 viewPos, float dis
 #endif
 #else
         vec3 shadowVis = vec3(1.0);
+#endif
+#ifdef PARALLAX_SHADOW_ACTIVE
+        shadowVis = min(shadowVis, vec3(parallaxShadow));
 #endif
 
         vec3 directLight = directFull * skyGate;

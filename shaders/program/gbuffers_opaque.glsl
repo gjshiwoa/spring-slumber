@@ -1,6 +1,7 @@
 // 不透明几何 gbuffer（terrain_solid / terrain / block / hand）：MRT 写入 colortex4/5。
-// colortex4 打包 sRGB albedo（a 通道复用为材质标记）与高光贴图；colortex5 存八面体观察法线与原始 lmcoord。
-// 支持入口宏特化：GBUFFER_SOLID 免 cutout discard 与 TXD 显式导数并支持 early_fragment_tests；GBUFFER_HAND 裁掉植物晃动与 mc_Entity。
+// colortex4 打包 sRGB albedo（a 通道复用为材质标记/视差自阴影遮蔽度）与高光贴图；colortex5 存八面体观察法线与原始 lmcoord。
+// 支持入口宏特化：GBUFFER_SOLID 免 cutout discard 与 TXD 显式导数并支持 early_fragment_tests；
+// GBUFFER_PARALLAX 开启地形视差与视差自阴影；GBUFFER_HAND 裁掉植物晃动与 mc_Entity。
 
 #include "/lib/common/globals/constants.glsl"
 #include "/lib/common/pipeline/varying_io.glsl"
@@ -10,8 +11,8 @@
 #include "/lib/common/pipeline/waving.glsl"
 #include "/lib/common/utils/packing.glsl"
 #include "/lib/common/pipeline/material.glsl"
-#include "/lib/common/pipeline/wetness.glsl"
 #include "/lib/common/utils/noise.glsl"
+#include "/lib/common/pipeline/parallax.glsl"
 
 VARYING vec2 vTexCoord;
 #ifdef GBUFFER_SOLID
@@ -27,6 +28,10 @@ VARYING vec3 vViewNormal; // 非 PBR 档直接插值顶点法线，省 vViewPos�
 #endif
 #ifndef GBUFFER_HAND
 flat VARYING float vMaterialID; // 材质标记（由 mc_Entity 判定）
+#endif
+#if defined(PARALLAX_ACTIVE) && defined(GBUFFER_PARALLAX)
+flat VARYING vec4 vTexCoordAM;  // tile 在图集中的 UV 起点（st）与跨度（pq）
+VARYING vec2 vTexCoordLocal;    // 片元在当前 tile 内的局部 UV [0, 1]
 #endif
 
 // ================================ FRAGMENT ================================
@@ -48,6 +53,82 @@ void main() {
 
     if (outsideRenderRegion()) discard;
 
+#if defined(PARALLAX_ACTIVE) && defined(GBUFFER_PARALLAX)
+    bool tbnValid;
+    mat3 tbn = calculateTBN(dp1, dp2, duv1, duv2, tbnValid);
+    // 植被薄片与退化 UV 跳过视差；其余地形在视距内按平滑/体素模式步进
+    bool skipParallax = !tbnValid || (abs(vMaterialID - MATERIAL_VEGETATION) < 0.5 / 255.0);
+    ParallaxTile pTile;
+    parallaxInitTile(vTexCoordAM, vViewPos, duv1, duv2, skipParallax, pTile);
+
+    vec2 sampleUv = vTexCoord;
+    float dither = 0.0;
+    ParallaxResult pRes;
+    pRes.uv = vTexCoord;
+    pRes.hitLocalUV = vTexCoordLocal;
+    pRes.hitHeight = 1.0;
+    pRes.normalTS = vec3(0.0, 0.0, 1.0);
+    pRes.normalAo = 1.0;
+    pRes.hasNormal = false;
+    pRes.isSideWall = false;
+
+    if (pTile.valid) {
+        vec3 rawViewTS = (-vViewPos) * tbn;
+        vec3 viewDirTS = normalize(vec3(rawViewTS.xy * pTile.aspectScale, max(rawViewTS.z, 0.0)));
+        dither = temporalBayer64(gl_FragCoord.xy);
+        evalParallaxMapping(pTile, vTexCoord, vTexCoordLocal, viewDirTS, duv1, duv2, dither, pRes);
+        sampleUv = pRes.uv;
+    }
+
+#ifdef GBUFFER_SOLID
+    vec3 albedoRgb = sampleMaterialTexture(tex, sampleUv, duv1, duv2).rgb * vColor;
+    vec4 color = vec4(albedoRgb, vMaterialID);
+#else
+    vec4 color = sampleMaterialTexture(tex, sampleUv, duv1, duv2) * vColor;
+    if (color.a < CUTOUT_REF) discard;
+    color.a = vMaterialID;
+#endif
+
+    vec4 specularSample = sampleMaterialTexture(specular, sampleUv, duv1, duv2);
+    vec3 viewNormal;
+    float normalAo;
+    if (pRes.hasNormal) {
+        viewNormal = normalize(tbn * pRes.normalTS);
+        normalAo = pRes.normalAo;
+        if (pRes.isSideWall) {
+            // 体素侧壁在极掠角下平滑回退至几何法线，抑制远距锯齿闪烁
+            float ndvGeom = max(dot(tbn[2], -normalize(vViewPos)), 0.0);
+            float grazeFade = smoothstep(0.0, PARALLAX_VOXEL_GRAZE_END, ndvGeom);
+            viewNormal = normalize(mix(tbn[2], viewNormal, grazeFade));
+        }
+    } else {
+#if PARALLAX_TYPE == 1
+        // 体素视差不受材质法线贴图影响，顶层与远距回退统一保持纯几何面法线
+        viewNormal = tbn[2];
+        normalAo = sampleMaterialTexture(normals, sampleUv, duv1, duv2).b;
+#else
+        vec3 normalSample = sampleMaterialTexture(normals, sampleUv, duv1, duv2).rgb;
+        viewNormal = tbnValid ? normalize(tbn * decodeNormalTS(normalSample.rg)) : tbn[2];
+        normalAo = normalSample.b;
+#endif
+    }
+
+    // 叠加 labPBR normals.b 微 AO（sRGB 域乘 sqrt(ao) 近似线性域乘 ao）
+    color.rgb = applyNormalMicroAoSrgb(color.rgb, normalAo);
+
+#ifdef PARALLAX_SHADOW_ACTIVE
+    if (pTile.valid) {
+        vec3 rawLightTS = shadowLightPosition * tbn;
+        vec3 lightDirTS = normalize(vec3(rawLightTS.xy * pTile.aspectScale, rawLightTS.z));
+        float parallaxShadow = evalParallaxShadow(pTile, pRes, lightDirTS, vLmcoord.y,
+                                                  fract(dither + 0.5));
+        color.a = encodeParallaxShadowMarker(color.a, parallaxShadow);
+    }
+#endif
+
+    outMaterial = packGbufferMaterialFromSample(color, specularSample);
+    outDetail = packGbufferDetail(viewNormal, vLmcoord);
+#else
 #ifdef GBUFFER_SOLID
     // 实心无 cutout discard：全部采样均处一致控制流，直接走 TXB
     vec3 albedoRgb = sampleMaterialTexture(tex, vTexCoord).rgb * vColor;
@@ -76,23 +157,8 @@ void main() {
 #endif
 
 #ifdef PBR_MATERIALS
-    vec3 geomNormalView;
-    vec3 viewNormal = gbufferViewNormalFromSample(dp1, dp2, duv1, duv2, normalSample, geomNormalView);
-
-#if defined(WET_SURFACE) && defined(WET_SURFACE_GBUFFER)
-    // 雨天地表湿滑：按露天度、朝上度与水坑噪声将法线压向几何面法线（hand 不启用；非 PBR 档法线本就为几何法线无需压平）
-    if (rainStrength > 0.0 && vLmcoord.y > WET_SKY_LM_LOW) {
-        // gbufferModelView 为正交视图旋转，第 2 列即世界 +Y 在观察空间的投影，免完整 mat3 乘法
-        float geomNormalWY = dot(gbufferModelView[1].xyz, geomNormalView);
-        float wetGate = terrainWetnessSkyGate(vLmcoord.y) * terrainWetnessUpGate(geomNormalWY);
-        if (wetGate > 0.0) {
-            // 保留逆视图平移，使噪声锚点与 deferred2 一致
-            vec2 worldXz = viewToRelativeWorld(vViewPos).xz + cameraPosition.xz;
-            float wet = terrainWetnessFromGate(worldXz, wetGate);
-            if (wet > 0.0) viewNormal = normalize(mix(viewNormal, geomNormalView, wet));
-        }
-    }
-#endif
+    vec3 viewNormal = gbufferViewNormalFromSample(dp1, dp2, duv1, duv2, normalSample);
+    color.rgb = applyNormalMicroAoSrgb(color.rgb, normalSample.b);
 
     outMaterial = packGbufferMaterialFromSample(color, specularSample);
     outDetail = packGbufferDetail(viewNormal, vLmcoord);
@@ -100,6 +166,7 @@ void main() {
     // 非 PBR 档：零 normals/specular 采样、零 TBN；encodeOctahedral 具 L1 齐次尺度不变性，免片元 normalize
     outMaterial = vec4(pack4x8To2x16(color), 0.0, 0.0);
     outDetail = packGbufferDetail(vViewNormal, vLmcoord);
+#endif
 #endif
 }
 
@@ -111,8 +178,8 @@ void main() {
 #ifndef GBUFFER_HAND
 // 须使用 attribute vec4 声明以兼容旧版 OptiFine 属性绑定
 attribute vec4 mc_Entity;
-#if defined(WAVING_PLANTS) && !defined(GBUFFER_SOLID)
-attribute vec4 mc_midTexCoord; // 纹理中点 UV，用于区分草类上下顶点
+#if (defined(WAVING_PLANTS) && !defined(GBUFFER_SOLID)) || (defined(PARALLAX_ACTIVE) && defined(GBUFFER_PARALLAX))
+attribute vec4 mc_midTexCoord; // 纹理中点 UV（用于植物上下顶点判定与视差 tile 定位）
 #endif
 #endif
 
@@ -138,6 +205,12 @@ void main() {
     vViewNormal = nLenSq > 1e-8 ? nView * inversesqrt(nLenSq) : vec3(0.0, 0.0, 1.0);
 #endif
     vTexCoord = gl_MultiTexCoord0.xy;
+#if defined(PARALLAX_ACTIVE) && defined(GBUFFER_PARALLAX)
+    vec2 midCoord = mc_midTexCoord.st;
+    vec2 texMinMid = vTexCoord - midCoord;
+    vTexCoordAM = vec4(min(vTexCoord, midCoord - texMinMid), abs(texMinMid) * 2.0);
+    vTexCoordLocal = sign(texMinMid) * 0.5 + 0.5;
+#endif
 #ifdef GBUFFER_SOLID
     vColor = gl_Color.rgb;
 #else

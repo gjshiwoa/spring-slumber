@@ -13,6 +13,7 @@
 
 VARYING vec3 vColor;
 VARYING vec2 vLmcoord;
+VARYING vec2 vRelWorldXZ;
 flat VARYING vec2 vNormalOct;
 flat VARYING float vMaterialID;
 
@@ -26,6 +27,9 @@ layout(location = 1) out vec4 outDetail;   // colortex5
 
 void main() {
     if (outsideRenderRegion()) discard;
+    // 水平距离小于 far * DH_CULL_FAR_FACTOR 直接丢弃，避免重叠带 DH 不透明块写入 dhDepthTex0 并穿透原版玻璃/镂空
+    float cullDist = far * DH_CULL_FAR_FACTOR;
+    if (dot(vRelWorldXZ, vRelWorldXZ) < cullDist * cullDist) discard;
 
     vec3 rgb = vColor;
 #ifdef DISTANT_HORIZONS_TEXTURES
@@ -48,6 +52,7 @@ void main() {
 void main() {
     vec4 viewPos = gl_ModelViewMatrix * gl_Vertex;
     gl_Position = applyTAAJitter(gl_ProjectionMatrix * viewPos);
+    vRelWorldXZ = (gbufferModelViewInverse * viewPos).xz;
 
     // DH 体素面为平面法线，顶点阶段直接完成八面体编码并 flat 传递，省片元编码与 1 路 varying
     vNormalOct = encodeOctahedral(gl_NormalMatrix * gl_Normal);

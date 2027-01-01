@@ -3,6 +3,8 @@
 # 选项来源与值表在 lib/common/globals/constants.glsl，屏幕布局在 shaders.properties。
 
 screen.SHADOWS=光照与阴影
+screen.SURFACE=材料表面
+screen.PARALLAX=视差与视差阴影
 screen.ATMOSPHERE=天空与大气
 screen.WATER=水面
 screen.POST=画质与后期
@@ -67,8 +69,9 @@ option.GTAO_STRENGTH.comment=GTAO 环境光遮蔽的浓淡（仅作用于环境�
 value.GTAO_STRENGTH.0.5=柔和
 value.GTAO_STRENGTH.1.0=默认
 value.GTAO_STRENGTH.1.5=较深
-option.PBR_MATERIALS=资源包 PBR 材质（labPBR）
-option.PBR_MATERIALS.comment=采样 labPBR 法线与高光贴图并构造逐像素 TBN。使用原版或非 PBR 材质包时保持关闭，可省去 2/3 的 gbuffer 图集带宽与法线计算开销。
+# ---- 材料表面 ----
+option.PBR_MATERIALS=材质包支持（法线/高光/视差）
+option.PBR_MATERIALS.comment=读取 labPBR 材质包的法线、微 AO、高度与高光贴图，是法线凹凸、PBR 高光与视差（POM）的总开关。使用原版或非 PBR 材质包时保持关闭，可省去 2/3 的 gbuffer 图集带宽与法线计算开销。
 option.DIRECT_SPECULAR=阳光镜面高光
 option.DIRECT_SPECULAR.comment=地形表面的日 / 月解析镜面高光。普通材质有轻微光泽，labPBR 材质的光滑面会出现真实的太阳耀斑。
 option.DIRECT_SPECULAR_STRENGTH=高光强度
@@ -83,6 +86,60 @@ value.VEGETATION_SSS_STRENGTH.0.25=轻微
 value.VEGETATION_SSS_STRENGTH.0.5=默认
 value.VEGETATION_SSS_STRENGTH.0.75=增强
 value.VEGETATION_SSS_STRENGTH.1.0=全档
+option.WET_SURFACE=雨天湿滑反射
+option.WET_SURFACE.comment=雨天积水清漆反射：保留地表原始凹凸法线用于漫反射与火把光，在延迟反射阶段将朝上水膜法线压平并执行屏幕空间反射。有一定性能开销。
+
+# ---- 视差与视差阴影 ----
+option.PARALLAX_MAPPING=视差贴图（POM）
+option.PARALLAX_MAPPING.comment=利用 labPBR 法线贴图 Alpha 高度通道在地形表面产生立体凹凸遮挡。需先开启「材质包支持（法线/高光/视差）」。
+option.PARALLAX_TYPE=视差模式
+option.PARALLAX_TYPE.comment=平滑视差同步平滑法线贴图并融合连续高度斜坡法线；体素视差沿像素网格精确穿格，呈现锐利立体砖块台阶。
+value.PARALLAX_TYPE.0=平滑视差（默认）
+value.PARALLAX_TYPE.1=体素视差
+option.PARALLAX_HEIGHT=视差深度
+option.PARALLAX_HEIGHT.comment=视差凹凸的物理深度（相对方块宽度）。过深在低分辨率贴图上容易拉长边缘。
+value.PARALLAX_HEIGHT.0.05=极浅
+value.PARALLAX_HEIGHT.0.10=浅
+value.PARALLAX_HEIGHT.0.15=较浅
+value.PARALLAX_HEIGHT.0.20=适中
+value.PARALLAX_HEIGHT.0.25=默认（labPBR）
+value.PARALLAX_HEIGHT.0.35=深
+value.PARALLAX_HEIGHT.0.50=极深
+option.PARALLAX_SAMPLES=视差采样步数
+option.PARALLAX_SAMPLES.comment=平滑模式控制基础切片数（掠角自动加倍并带精修），体素模式按 2 倍映射最大穿格步数。越高越精细也越吃性能。
+value.PARALLAX_SAMPLES.16=16（流畅）
+value.PARALLAX_SAMPLES.24=24（默认）
+value.PARALLAX_SAMPLES.32=32
+value.PARALLAX_SAMPLES.48=48（精细）
+value.PARALLAX_SAMPLES.64=64（极高）
+option.PARALLAX_DISTANCE=视差有效距离
+option.PARALLAX_DISTANCE.comment=视差与视差自阴影的最大生效距离（格），自一半距离起平滑淡出至平面。
+value.PARALLAX_DISTANCE.16.0=16 格（近）
+value.PARALLAX_DISTANCE.24.0=24 格
+value.PARALLAX_DISTANCE.32.0=32 格（默认）
+value.PARALLAX_DISTANCE.48.0=48 格
+value.PARALLAX_DISTANCE.64.0=64 格（远）
+option.PARALLAX_NORMAL_STRENGTH=高度斜坡法线强度
+option.PARALLAX_NORMAL_STRENGTH.comment=仅平滑视差生效：将平滑高度场的连续斜坡法线叠加到平滑贴图法线上的强度。0 仅保留双线性平滑的贴图法线。
+value.PARALLAX_NORMAL_STRENGTH.0.0=关闭
+value.PARALLAX_NORMAL_STRENGTH.0.25=柔和
+value.PARALLAX_NORMAL_STRENGTH.0.5=默认
+value.PARALLAX_NORMAL_STRENGTH.0.75=较强
+value.PARALLAX_NORMAL_STRENGTH.1.0=完全
+option.PARALLAX_SHADOW=视差自阴影
+option.PARALLAX_SHADOW.comment=沿主光源方向追踪高度场凹凸投出的精细自阴影（仅主世界直射光生效，室内与背光面自动跳过）。
+option.PARALLAX_SHADOW_SAMPLES=视差阴影步数
+option.PARALLAX_SHADOW_SAMPLES.comment=平滑模式控制阴影步进次数，体素模式按 2 倍映射 DDA 穿格步数上限。
+value.PARALLAX_SHADOW_SAMPLES.6=6（流畅）
+value.PARALLAX_SHADOW_SAMPLES.8=8（默认）
+value.PARALLAX_SHADOW_SAMPLES.12=12（精细）
+value.PARALLAX_SHADOW_SAMPLES.16=16（极高）
+option.PARALLAX_SHADOW_SOFTNESS=视差阴影柔和度
+option.PARALLAX_SHADOW_SOFTNESS.comment=调节视差自阴影的浓淡与半影过渡锐度。
+value.PARALLAX_SHADOW_SOFTNESS.0.5=柔和
+value.PARALLAX_SHADOW_SOFTNESS.1.0=默认
+value.PARALLAX_SHADOW_SOFTNESS.1.5=偏硬
+value.PARALLAX_SHADOW_SOFTNESS.2.0=锐利
 
 # ---- 天空与大气 ----
 option.CLOUDS_2D=云层
@@ -175,8 +232,6 @@ value.WATER_CAUSTICS_BOOST.1.5=柔和
 value.WATER_CAUSTICS_BOOST.2.0=默认
 value.WATER_CAUSTICS_BOOST.2.8=较强
 value.WATER_CAUSTICS_BOOST.3.6=强烈
-option.WET_SURFACE=雨天湿滑反射
-option.WET_SURFACE.comment=雨天积水反光：露天地面法线被压平并获得屏幕空间反射。有一定性能开销。
 
 # ---- 画质与后期 ----
 option.TAAU=时域超分辨率（TAAU）

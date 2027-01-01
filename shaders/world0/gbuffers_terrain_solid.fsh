@@ -5,5 +5,5 @@ layout(early_fragment_tests) in;
 #endif
 #define STAGE_FRAGMENT
 #define GBUFFER_SOLID
-#define WET_SURFACE_GBUFFER
+#define GBUFFER_PARALLAX
 #include "/program/gbuffers_opaque.glsl"

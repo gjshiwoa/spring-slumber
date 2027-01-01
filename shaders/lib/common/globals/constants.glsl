@@ -37,6 +37,9 @@ const int shadowcolor1Format = RG8;            // RSM VPL 迎光半球法线 xy�
 const int colortex20Format = R32F; // SR 合并原版与 LOD 深度
 */
 #endif
+#ifdef DISTANT_HORIZONS
+const float DH_CULL_FAR_FACTOR = 0.80; // DH 水平重叠剔除系数（距离 < far * 系数直接丢弃，防穿帮与双混）
+#endif
 #ifdef VOXY
 /*
 const int colortex16Format = RGBA16F;
@@ -544,8 +547,52 @@ const float DIRECT_SKYLIGHT_UW_LOW    = 0.0;
 const float DIRECT_SKYLIGHT_UW_HIGH   = 0.65;
 const float DIRECT_SKYLIGHT_GATE_EPS  = 1e-6;
 
+// ---- 表面材质与视差（labPBR + 平滑/体素视差 + 视差自阴影）----
 // 资源包 labPBR 材质贴图（开启后采样 normals/specular 并构造片元 TBN；原版材质关闭可省 2/3 图集带宽与 TBN 开销）
 //#define PBR_MATERIALS
+
+// 视差映射（需开启 PBR_MATERIALS；支持平滑视差含法线平滑与体素视差）
+//#define PARALLAX_MAPPING
+// 视差模式：0=平滑视差（同步平滑法线），1=体素视差
+#define PARALLAX_TYPE 0 // [0 1]
+// 视差深度（相对方块宽度，0.25 对齐 labPBR 1.3 标准 25% 深度）
+#define PARALLAX_HEIGHT 0.25 // [0.05 0.10 0.15 0.20 0.25 0.35 0.50]
+// 视差采样步数（平滑控制切片数，体素按 2x 映射最大穿格步数）
+#define PARALLAX_SAMPLES 24 // [16 24 32 48 64]
+// 视差有效距离（格，0.5x 起平滑淡出）
+#define PARALLAX_DISTANCE 32.0 // [16.0 24.0 32.0 48.0 64.0]
+// 平滑视差高度斜坡法线融合强度
+#define PARALLAX_NORMAL_STRENGTH 0.5 // [0.0 0.25 0.5 0.75 1.0]
+// 视差自阴影（仅主世界直射光生效）
+#define PARALLAX_SHADOW
+// 视差自阴影步数
+#define PARALLAX_SHADOW_SAMPLES 8 // [6 8 12 16]
+// 视差自阴影柔和度
+#define PARALLAX_SHADOW_SOFTNESS 1.0 // [0.5 1.0 1.5 2.0]
+
+// 内部派生宏（须使用裸 #ifdef 引用选项名，确保 Iris / OptiFine 扫描器识别为布尔开关；不得用于门控 DRAWBUFFERS / shaders.properties）
+#ifdef PARALLAX_MAPPING
+#ifdef PBR_MATERIALS
+#define PARALLAX_ACTIVE
+#endif
+#endif
+#ifdef PARALLAX_SHADOW
+#if defined(PARALLAX_ACTIVE) && !defined(DIM_NO_DIRECT_LIGHT)
+#define PARALLAX_SHADOW_ACTIVE
+#endif
+#endif
+
+const float PARALLAX_HEIGHT_MIN        = 0.5 / 255.0;
+const float PARALLAX_HEIGHT_TOP        = 254.5 / 255.0;
+const float PARALLAX_VIEW_Z_MIN        = 0.12;
+const float PARALLAX_LIGHT_Z_MIN       = 0.10;
+const float PARALLAX_SMOOTH_FP_LOW     = 0.75;  // 平滑法线近景双线性 -> 远景硬件 Mip 过渡起点（纹素/像素）
+const float PARALLAX_SMOOTH_FP_HIGH    = 1.50;  // 平滑法线过渡终点（纹素/像素）
+const float PARALLAX_VOXEL_FP_LOW      = 1.25;  // 体素视差远景足迹收束起点（纹素/像素）
+const float PARALLAX_VOXEL_FP_HIGH     = 2.25;  // 体素视差远景足迹跳过终点（纹素/像素）
+const float PARALLAX_VOXEL_GRAZE_END   = 0.25;  // 体素侧壁掠视法线平滑回退上沿（NdotV）
+const float PARALLAX_SHADOW_OCC_MAX    = 250.0; // colortex4.g 低 8-bit 视差遮蔽量化上限（0=无遮蔽, 1..250=遮蔽, 251..253=植被/LOD）
+const float NORMAL_MICRO_AO_STRENGTH   = 0.20;  // labPBR normals.b 微 AO 轻微叠加权重（防凹槽过度发黑）
 
 // 直射 GGX 高光（开启 PBR_MATERIALS 时消费 labPBR 高光贴图，关闭时按默认漫粗糙度解析求值）
 #define DIRECT_SPECULAR
@@ -875,7 +922,7 @@ const float GI_REBLUR_MIN_RADIUS_MAX = 20.0;  // 收敛 RSM GI 像素半径上�
 const float GI_REBLUR_MAX_RADIUS_AO  = 2.4;   // 解遮挡初帧 GTAO 最大模糊半径（渲染像素，防抹平墙角）
 const float GI_REBLUR_MIN_RADIUS_AO  = 1.15;  // 收敛后 GTAO 最小递归模糊半径（渲染像素，保底座锐度且覆盖紧邻像素）
 
-// ---- 雨天地表湿滑（法线压平 + deferred6 SSR）----
+// ---- 雨天地表湿滑（deferred6 清漆水膜法线压平 + SSR）----
 #define WET_SURFACE
 #ifdef WET_SURFACE
 const float WET_SKY_LM_LOW        = 0.90;
@@ -886,6 +933,8 @@ const float WET_NOISE_FLOOR       = 0.1;
 const float WET_NOISE_SCALE       = 1.0 / 38.5; // noisetex.r(~10.5格) + .g(~3.8格) 单次采样合成双尺度水洼
 const float WET_TOP_NORMAL_LOW    = -1.0;
 const float WET_TOP_NORMAL_HIGH   = 1.0;
+const float WET_FLAT_UP_LOW       = 0.50; // 湿滑水膜向世界 +Y 压平的朝上法线 Y 下限（保护竖直墙与体素侧壁）
+const float WET_FLAT_UP_HIGH      = 0.85; // 湿滑水膜向世界 +Y 压平的朝上法线 Y 上限
 const float WET_SSR_MIN_WETNESS   = 0.03;
 const float WET_SSR_FADE_START    = 112.0; // 雨天湿滑 SSR 中远距淡出起点（格，防数千格 LOD 全屏 SSR 与水洼噪点）
 const float WET_SSR_FADE_END      = 224.0; // 雨天湿滑 SSR 跳过终点（格）

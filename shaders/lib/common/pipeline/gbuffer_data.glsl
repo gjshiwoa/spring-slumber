@@ -16,6 +16,17 @@ float materialSSSStrength(float marker) {
     return abs(marker - MATERIAL_VEGETATION) < 0.5 / 255.0 ? VEGETATION_SSS_STRENGTH : 0.0;
 }
 
+// 由 colortex4.g 低 8-bit 材质标记槽解码视差自阴影可见性（0 与 >=251 返回 1.0；1..250 为遮蔽度）
+float materialParallaxShadow(float marker) {
+#ifdef PARALLAX_SHADOW_ACTIVE
+    float code = floor(marker * 255.0 + 0.5);
+    if (code >= 0.5 && code <= PARALLAX_SHADOW_OCC_MAX + 0.5) {
+        return 1.0 - code * (1.0 / PARALLAX_SHADOW_OCC_MAX);
+    }
+#endif
+    return 1.0;
+}
+
 #ifdef LOD_ACTIVE
 bool isLodMaterialMarker(float marker) {
     return abs(marker - MATERIAL_LOD) < 0.5 / 255.0

@@ -113,17 +113,20 @@ vec3 relativeWorldToShadowScreen(vec3 relativeWorldPos, out float distortFactor)
 
 // ---- 片段导数法线与 TBN ----
 
-// 由预求位置屏幕导数计算观察空间几何法线（便于推迟至 discard 后调用）
+// 由预求位置屏幕导数计算观察空间几何法线（便于推迟至 discard 后调用；零面积三角形回退 +Z）
 vec3 geomNormalFromDerivatives(vec3 dp1, vec3 dp2) {
-    return normalize(cross(dp1, dp2));
+    vec3 c = cross(dp1, dp2);
+    float lenSq = dot(c, c);
+    return lenSq > 1e-30 ? c * inversesqrt(lenSq) : vec3(0.0, 0.0, 1.0);
 }
 
 vec3 calculateGeomNormal(vec3 viewPos) {
     return geomNormalFromDerivatives(dFdx(viewPos), dFdy(viewPos));
 }
 
-// 由观察空间位置与 UV 屏幕导数构造 TBN（导数须在 discard 前求好传入）
-mat3 calculateTBN(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2) {
+// 由观察空间位置与 UV 屏幕导数构造 TBN（导数须在 discard 前求好传入；退化 UV 时标记 valid = false）
+// 注意：|t|^2 = (|dp| * |duv|)^2 在近景高分屏 + 大图集下可小至 ~1e-14..1e-22，阈值须远小于该量级
+mat3 calculateTBN(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, out bool valid) {
     vec3 n = geomNormalFromDerivatives(dp1, dp2);
 
     vec3 dp2perp = cross(dp2, n);
@@ -132,8 +135,19 @@ mat3 calculateTBN(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2) {
     vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
     vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
 
-    float invmax = inversesqrt(max(dot(t, t), dot(b, b)));
+    float maxLenSq = max(dot(t, t), dot(b, b));
+    if (maxLenSq <= 1e-30) {
+        valid = false;
+        return mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), n);
+    }
+    valid = true;
+    float invmax = inversesqrt(maxLenSq);
     return mat3(t * invmax, b * invmax, n);
+}
+
+mat3 calculateTBN(vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2) {
+    bool valid;
+    return calculateTBN(dp1, dp2, duv1, duv2, valid);
 }
 
 #endif

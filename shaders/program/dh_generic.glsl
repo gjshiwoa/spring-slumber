@@ -14,6 +14,7 @@
 VARYING vec3 vColor;
 VARYING vec2 vLmcoord;
 VARYING vec3 vViewNormal;
+VARYING vec2 vRelWorldXZ;
 flat VARYING float vDiscard;
 
 // ================================ FRAGMENT ================================
@@ -26,6 +27,8 @@ layout(location = 1) out vec4 outDetail;   // colortex5
 
 void main() {
     if (vDiscard > 0.5 || outsideRenderRegion()) discard;
+    float cullDist = far * DH_CULL_FAR_FACTOR;
+    if (dot(vRelWorldXZ, vRelWorldXZ) < cullDist * cullDist) discard;
 
     outMaterial = vec4(pack4x8To2x16(vec4(vColor, MATERIAL_LOD)), 0.0, 0.0);
     outDetail = vec4(encodeOctahedral(vViewNormal), vLmcoord);
@@ -43,12 +46,14 @@ void main() {
         vColor = vec3(0.0);
         vLmcoord = vec2(0.0);
         vViewNormal = vec3(0.0, 0.0, 1.0);
+        vRelWorldXZ = vec2(0.0);
         vDiscard = 1.0;
         return;
     }
 #endif
     vec4 viewPos = gl_ModelViewMatrix * gl_Vertex;
     gl_Position = applyTAAJitter(gl_ProjectionMatrix * viewPos);
+    vRelWorldXZ = (gbufferModelViewInverse * viewPos).xz;
 
     vViewNormal = gl_NormalMatrix * gl_Normal;
 

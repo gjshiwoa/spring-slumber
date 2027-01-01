@@ -30,6 +30,7 @@
 VARYING vec4 vColor;
 VARYING vec2 vLmcoord;
 VARYING vec3 vViewPos;
+VARYING vec2 vRelWorldXZ;
 flat VARYING vec3 vFaceNormalW;
 flat VARYING vec2 vJitter;
 flat VARYING vec3 vSunDirection;
@@ -53,15 +54,14 @@ layout(location = 0) out vec4 outColor; // colortex6
 
 void main() {
     if (outsideRenderRegion()) discard;
+    // 水平距离小于 far * DH_CULL_FAR_FACTOR 直接丢弃，防止 DH 重叠带半透明方块穿透原版玻璃或与原版水面双混
+    float cullDist = far * DH_CULL_FAR_FACTOR;
+    if (dot(vRelWorldXZ, vRelWorldXZ) < cullDist * cullDist) discard;
 
-    // DH 硬件深度测试不含原版几何，须手动检查 depthtex1 剔除被原版不透明地形/建筑/手部遮挡的片元
+    // DH 硬件深度测试不含原版几何：原版已存在不透明深度（含手部）一律丢弃，与 deferred_init 保持一致
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float vanillaDepth = texelFetch(depthtex1, pixel, 0).r;
-    if (vanillaDepth < TAA_HAND_DEPTH) discard;
-    if (vanillaDepth < 1.0) {
-        float vanillaViewZ = -gbufferProjection[3].z / (vanillaDepth * 2.0 - 1.0 + gbufferProjection[2].z);
-        if (vanillaViewZ >= vViewPos.z - 0.01) discard;
-    }
+    if (vanillaDepth < 1.0) discard;
 
     vec2 lm = remapLightmap(vLmcoord);
     if (vWaterFlags.z > 0.5) {
@@ -104,6 +104,7 @@ void main() {
     vColor = gl_Color;
     vLmcoord = gl_MultiTexCoord2.xy;
     vViewPos = viewPos.xyz;
+    vRelWorldXZ = (gbufferModelViewInverse * viewPos).xz;
     vJitter = taaJitterUV();
 
 #ifdef DH_BLOCK_WATER

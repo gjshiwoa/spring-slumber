@@ -137,22 +137,29 @@ void main() {
     // 仅按湿度早退，Fresnel 只参与混合权重，避免脚下出现硬边干圈
     if (wet < WET_SSR_MIN_WETNESS) return;
 
+    // 清漆水膜模型：仅在湿滑 SSR 阶段将朝上表面反射法线朝重力水平面 (+Y) 压平，
+    // 保留 colortex5 原始 PBR/视差法线供漫反射与火把光使用，并保护竖直墙与体素侧壁不被压平
+    float flatUp = smoothstep(WET_FLAT_UP_LOW, WET_FLAT_UP_HIGH, normalWorld.y);
+    vec3 reflNormalW = flatUp > 0.0
+                     ? normalize(mix(normalWorld, vec3(0.0, 1.0, 0.0), wet * flatUp))
+                     : normalWorld;
+
     vec2 lm = remapLightmap(gNormalLm.ba);
     vec3 viewDirW = normalize(viewToWorldDirection(viewPos));
-    float weight = wet * waterFresnel(viewDirW, normalWorld, false);
+    float weight = wet * waterFresnel(viewDirW, reflNormalW, false);
 
     // 天光门控仅作用于命中段雾的直射分量；雨天不渲染镜中日月盘（sunVisibility = 0）
     float skyGate = smoothstep(DIRECT_SKYLIGHT_GATE_LOW, DIRECT_SKYLIGHT_GATE_HIGH, lm.y);
     skyGate *= skyGate;
     skyGate *= skyGate;
 
-    vec3 reflDirW = reflect(viewDirW, normalWorld);
+    vec3 reflDirW = reflect(viewDirW, reflNormalW);
     vec2 hitUv;
     float ssrConfidence;
     float hitDepth;
     vec3 hitViewPos;
     bool ssrHit = waterSSR(viewPos, mat3(gbufferModelView) * reflDirW, distWorld,
-                           mat3(gbufferModelView) * normalWorld, vJitter,
+                           mat3(gbufferModelView) * reflNormalW, vJitter,
                            hitUv, ssrConfidence, hitDepth, hitViewPos);
     vec3 reflColor = vec3(0.0);
     if (ssrHit) {
